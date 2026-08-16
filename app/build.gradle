@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.vibeforge.capture3d'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.vibeforge.capture3d"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    signingConfigs {
+        release {
+            storeFile     file("${rootProject.projectDir}/app/release.keystore")
+            storePassword System.getenv("APP_KEYSTORE_PASSWORD") ?: "android"
+            keyAlias      System.getenv("APP_KEY_ALIAS")         ?: "androiddebugkey"
+            keyPassword   System.getenv("APP_KEY_PASSWORD")      ?: "android"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.12.0'
+    implementation 'com.google.ar:core:1.41.0'
+}

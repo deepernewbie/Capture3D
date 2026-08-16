@@ -1,0 +1,529 @@
+package com.vibeforge.capture3d
+
+import android.content.Context
+import android.graphics.Bitmap
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+class ProjectMeta {
+    var id: String = ""
+    var name: String = "Untitled"
+    var created: Long = 0
+    var modified: Long = 0
+    var durationMs: Long = 0
+    var pointCount: Int = 0
+    var voxelSize: Float = 0.025f
+    var areaM2: Float = 0f
+    var keyframes: Int = 0
+    var depthMode: String = "unknown"
+    var quality: String = Quality.BALANCED.name
+    var device: String = ""
+    var complete: Boolean = false
+    var meshStatus: String = "none"
+    var gaussianStatus: String = "none"
+    var formatVersion: Int = Store.FORMAT_VERSION
+
+    fun toJson(): JSONObject {
+        val o = JSONObject()
+        o.put("format", "capture3d")
+        o.put("formatVersion", formatVersion)
+        o.put("id", id)
+        o.put("name", name)
+        o.put("created", created)
+        o.put("modified", modified)
+        o.put("durationMs", durationMs)
+        o.put("pointCount", pointCount)
+        o.put("voxelSize", voxelSize.toDouble())
+        o.put("areaM2", areaM2.toDouble())
+        o.put("keyframes", keyframes)
+        o.put("depthMode", depthMode)
+        o.put("quality", quality)
+        o.put("device", device)
+        o.put("complete", complete)
+        o.put("meshStatus", meshStatus)
+        o.put("gaussianStatus", gaussianStatus)
+        return o
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): ProjectMeta {
+            val m = ProjectMeta()
+            m.formatVersion = o.optInt("formatVersion", 1)
+            m.id = o.optString("id", "")
+            m.name = o.optString("name", "Untitled")
+            m.created = o.optLong("created", 0)
+            m.modified = o.optLong("modified", 0)
+            m.durationMs = o.optLong("durationMs", 0)
+            m.pointCount = o.optInt("pointCount", 0)
+            m.voxelSize = o.optDouble("voxelSize", 0.025).toFloat()
+            m.areaM2 = o.optDouble("areaM2", 0.0).toFloat()
+            m.keyframes = o.optInt("keyframes", 0)
+            m.depthMode = o.optString("depthMode", "unknown")
+            m.quality = o.optString("quality", Quality.BALANCED.name)
+            m.device = o.optString("device", "")
+            m.complete = o.optBoolean("complete", false)
+            m.meshStatus = o.optString("meshStatus", "none")
+            m.gaussianStatus = o.optString("gaussianStatus", "none")
+            return m
+        }
+    }
+}
+
+/** Interleaved x, y, z, r, g, b floats plus the bounding box of the cloud. */
+class PointData(val data: FloatArray, val count: Int) {
+    var minX = 0f; var minY = 0f; var minZ = 0f
+    var maxX = 0f; var maxY = 0f; var maxZ = 0f
+
+    fun computeBounds() {
+        if (count == 0) return
+        minX = Float.MAX_VALUE; minY = Float.MAX_VALUE; minZ = Float.MAX_VALUE
+        maxX = -Float.MAX_VALUE; maxY = -Float.MAX_VALUE; maxZ = -Float.MAX_VALUE
+        var i = 0
+        while (i < count * 6) {
+            val x = data[i]; val y = data[i + 1]; val z = data[i + 2]
+            if (x < minX) minX = x
+            if (y < minY) minY = y
+            if (z < minZ) minZ = z
+            if (x > maxX) maxX = x
+            if (y > maxY) maxY = y
+            if (z > maxZ) maxZ = z
+            i += 6
+        }
+    }
+
+    fun centerX(): Float = (minX + maxX) * 0.5f
+    fun centerY(): Float = (minY + maxY) * 0.5f
+    fun centerZ(): Float = (minZ + maxZ) * 0.5f
+    fun radius(): Float {
+        val dx = maxX - minX; val dy = maxY - minY; val dz = maxZ - minZ
+        val r = Math.sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat() * 0.5f
+        return if (r < 0.5f) 1.5f else r
+    }
+}
+
+/** A recorded camera position along the physical capture path. */
+class TrajectorySample(
+    val x: Float, val y: Float, val z: Float,
+    val qx: Float, val qy: Float, val qz: Float, val qw: Float,
+    val t: Float
+)
+
+object Store {
+    const val FORMAT_VERSION = 1
+    private const val POINT_MAGIC = 0x50443343      // "C3DP" little endian
+    private const val TRAJ_MAGIC = 0x54443343       // "C3DT" little endian
+
+    fun root(ctx: Context): File {
+        val f = File(ctx.filesDir, "projects")
+        if (!f.exists()) f.mkdirs()
+        return f
+    }
+
+    fun dir(ctx: Context, id: String): File = File(root(ctx), id)
+
+    fun list(ctx: Context): List<ProjectMeta> {
+        val out = ArrayList<ProjectMeta>()
+        val dirs = root(ctx).listFiles() ?: return out
+        for (d in dirs) {
+            if (!d.isDirectory) continue
+            val m = loadMeta(d) ?: continue
+            out.add(m)
+        }
+        out.sortByDescending { it.modified }
+        return out
+    }
+
+    fun create(ctx: Context, name: String, quality: Quality): ProjectMeta {
+        val id = "cap_" + System.currentTimeMillis()
+        val d = dir(ctx, id)
+        d.mkdirs()
+        File(d, "reconstruction").mkdirs()
+        File(d, "cameras").mkdirs()
+        File(d, "cameras/frames").mkdirs()
+        File(d, "thumbnails").mkdirs()
+        File(d, "metadata").mkdirs()
+        val m = ProjectMeta()
+        m.id = id
+        m.name = name
+        m.created = System.currentTimeMillis()
+        m.modified = m.created
+        m.quality = quality.name
+        m.voxelSize = quality.voxelSize
+        m.device = android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+        saveMeta(d, m)
+        return m
+    }
+
+    fun saveMeta(projectDir: File, meta: ProjectMeta) {
+        meta.modified = System.currentTimeMillis()
+        writeAtomic(File(projectDir, "project.json"), meta.toJson().toString(2).toByteArray())
+    }
+
+    fun loadMeta(projectDir: File): ProjectMeta? {
+        val f = File(projectDir, "project.json")
+        if (!f.exists()) return null
+        return try {
+            val m = ProjectMeta.fromJson(JSONObject(f.readText()))
+            if (m.id.isEmpty()) m.id = projectDir.name
+            m
+        } catch (e: Exception) {
+            Diag.note("Could not read " + projectDir.name + ": " + (e.message ?: ""))
+            null
+        }
+    }
+
+    fun delete(ctx: Context, id: String): Boolean = dir(ctx, id).deleteRecursively()
+
+    fun duplicate(ctx: Context, id: String): ProjectMeta? {
+        val src = dir(ctx, id)
+        val meta = loadMeta(src) ?: return null
+        val newId = "cap_" + System.currentTimeMillis()
+        val dst = dir(ctx, newId)
+        return try {
+            src.copyRecursively(dst, true)
+            meta.id = newId
+            meta.name = meta.name + " copy"
+            meta.created = System.currentTimeMillis()
+            saveMeta(dst, meta)
+            meta
+        } catch (e: Exception) {
+            Diag.note("Duplicate failed: " + (e.message ?: ""))
+            null
+        }
+    }
+
+    fun rename(ctx: Context, id: String, name: String) {
+        val d = dir(ctx, id)
+        val m = loadMeta(d) ?: return
+        m.name = name
+        saveMeta(d, m)
+    }
+
+    // --- atomic writes -----------------------------------------------------
+
+    /** Writes to a temp file, keeps the previous file as .bak until the swap succeeded. */
+    fun writeAtomic(target: File, bytes: ByteArray) {
+        val tmp = File(target.absolutePath + ".tmp")
+        val bak = File(target.absolutePath + ".bak")
+        val out = BufferedOutputStream(FileOutputStream(tmp))
+        out.use { it.write(bytes) }
+        if (target.exists()) {
+            bak.delete()
+            target.renameTo(bak)
+        }
+        if (!tmp.renameTo(target)) {
+            // Put the old file back rather than losing both.
+            if (bak.exists()) bak.renameTo(target)
+            throw RuntimeException("Could not replace " + target.name)
+        }
+        bak.delete()
+    }
+
+    // --- point cloud -------------------------------------------------------
+
+    fun pointsFile(projectDir: File): File = File(projectDir, "reconstruction/pointcloud.bin")
+
+    fun writePoints(projectDir: File, data: FloatArray, count: Int, voxelSize: Float) {
+        val header = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+        header.putInt(POINT_MAGIC)
+        header.putInt(FORMAT_VERSION)
+        header.putInt(count)
+        header.putFloat(voxelSize)
+        header.putFloat(0f); header.putFloat(0f); header.putFloat(0f)
+        header.putInt(0)
+
+        val target = pointsFile(projectDir)
+        target.parentFile?.mkdirs()
+        val tmp = File(target.absolutePath + ".tmp")
+        val out = BufferedOutputStream(FileOutputStream(tmp), 1 shl 16)
+        out.use { stream ->
+            stream.write(header.array())
+            val chunkPoints = 4096
+            val buf = ByteBuffer.allocate(chunkPoints * 16).order(ByteOrder.LITTLE_ENDIAN)
+            var i = 0
+            while (i < count) {
+                buf.clear()
+                val end = minOf(count, i + chunkPoints)
+                var j = i
+                while (j < end) {
+                    val o = j * 6
+                    buf.putFloat(data[o])
+                    buf.putFloat(data[o + 1])
+                    buf.putFloat(data[o + 2])
+                    buf.put(((data[o + 3].coerceIn(0f, 1f)) * 255f).toInt().toByte())
+                    buf.put(((data[o + 4].coerceIn(0f, 1f)) * 255f).toInt().toByte())
+                    buf.put(((data[o + 5].coerceIn(0f, 1f)) * 255f).toInt().toByte())
+                    buf.put(0)
+                    j++
+                }
+                stream.write(buf.array(), 0, (end - i) * 16)
+                i = end
+            }
+        }
+        val bak = File(target.absolutePath + ".bak")
+        if (target.exists()) {
+            bak.delete()
+            target.renameTo(bak)
+        }
+        if (!tmp.renameTo(target)) {
+            if (bak.exists()) bak.renameTo(target)
+            throw RuntimeException("Could not replace pointcloud.bin")
+        }
+        bak.delete()
+    }
+
+    fun readPoints(projectDir: File): PointData? {
+        val f = pointsFile(projectDir)
+        if (!f.exists()) return null
+        return try {
+            val input = BufferedInputStream(FileInputStream(f), 1 shl 16)
+            input.use { stream ->
+                val head = ByteArray(32)
+                if (stream.read(head) != 32) return null
+                val hb = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = hb.int
+                if (magic != POINT_MAGIC) {
+                    Diag.note("pointcloud.bin has an unexpected header")
+                    return null
+                }
+                hb.int // version, single version so far
+                val count = hb.int
+                if (count <= 0) return PointData(FloatArray(0), 0)
+                val data = FloatArray(count * 6)
+                val chunkPoints = 4096
+                val raw = ByteArray(chunkPoints * 16)
+                var read = 0
+                while (read < count) {
+                    val want = minOf(chunkPoints, count - read) * 16
+                    var got = 0
+                    while (got < want) {
+                        val n = stream.read(raw, got, want - got)
+                        if (n <= 0) break
+                        got += n
+                    }
+                    if (got < want) break
+                    val bb = ByteBuffer.wrap(raw, 0, got).order(ByteOrder.LITTLE_ENDIAN)
+                    var k = 0
+                    while (k < got / 16) {
+                        val o = (read + k) * 6
+                        data[o] = bb.float
+                        data[o + 1] = bb.float
+                        data[o + 2] = bb.float
+                        data[o + 3] = (bb.get().toInt() and 0xFF) / 255f
+                        data[o + 4] = (bb.get().toInt() and 0xFF) / 255f
+                        data[o + 5] = (bb.get().toInt() and 0xFF) / 255f
+                        bb.get()
+                        k++
+                    }
+                    read += got / 16
+                }
+                val pd = PointData(data, read)
+                pd.computeBounds()
+                pd
+            }
+        } catch (e: Exception) {
+            Diag.note("Could not read point cloud: " + (e.message ?: ""))
+            null
+        }
+    }
+
+    // --- trajectory --------------------------------------------------------
+
+    fun writeTrajectory(projectDir: File, samples: List<TrajectorySample>) {
+        val buf = ByteBuffer.allocate(12 + samples.size * 32).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(TRAJ_MAGIC)
+        buf.putInt(FORMAT_VERSION)
+        buf.putInt(samples.size)
+        for (s in samples) {
+            buf.putFloat(s.x); buf.putFloat(s.y); buf.putFloat(s.z)
+            buf.putFloat(s.qx); buf.putFloat(s.qy); buf.putFloat(s.qz); buf.putFloat(s.qw)
+            buf.putFloat(s.t)
+        }
+        val f = File(projectDir, "cameras/trajectory.bin")
+        f.parentFile?.mkdirs()
+        writeAtomic(f, buf.array())
+    }
+
+    fun readTrajectory(projectDir: File): List<TrajectorySample> {
+        val out = ArrayList<TrajectorySample>()
+        val f = File(projectDir, "cameras/trajectory.bin")
+        if (!f.exists()) return out
+        try {
+            val bytes = f.readBytes()
+            if (bytes.size < 12) return out
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            if (bb.int != TRAJ_MAGIC) return out
+            bb.int
+            val n = bb.int
+            var i = 0
+            while (i < n && bb.remaining() >= 32) {
+                out.add(
+                    TrajectorySample(
+                        bb.float, bb.float, bb.float,
+                        bb.float, bb.float, bb.float, bb.float,
+                        bb.float
+                    )
+                )
+                i++
+            }
+        } catch (e: Exception) {
+            Diag.note("Could not read trajectory: " + (e.message ?: ""))
+        }
+        return out
+    }
+
+    // --- thumbnails --------------------------------------------------------
+
+    fun saveJpeg(file: File, bitmap: Bitmap, quality: Int) {
+        file.parentFile?.mkdirs()
+        val out = BufferedOutputStream(FileOutputStream(file))
+        out.use { bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it) }
+    }
+
+    fun previewFile(projectDir: File): File = File(projectDir, "thumbnails/preview.jpg")
+
+    // --- packaging ---------------------------------------------------------
+
+    fun zipProject(projectDir: File, target: File) {
+        target.parentFile?.mkdirs()
+        val out = ZipOutputStream(BufferedOutputStream(FileOutputStream(target), 1 shl 16))
+        out.use { zip ->
+            addToZip(zip, projectDir, "")
+        }
+    }
+
+    private fun addToZip(zip: ZipOutputStream, dir: File, prefix: String) {
+        val files = dir.listFiles() ?: return
+        val buf = ByteArray(1 shl 16)
+        for (f in files) {
+            if (f.name.endsWith(".tmp") || f.name.endsWith(".bak")) continue
+            val entryName = if (prefix.isEmpty()) f.name else "$prefix/${f.name}"
+            if (f.isDirectory) {
+                addToZip(zip, f, entryName)
+            } else {
+                zip.putNextEntry(ZipEntry(entryName))
+                val input = BufferedInputStream(FileInputStream(f), 1 shl 16)
+                input.use { stream ->
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        zip.write(buf, 0, n)
+                    }
+                }
+                zip.closeEntry()
+            }
+        }
+    }
+
+    /** Returns the imported project, or throws with a message worth showing the user. */
+    fun importZip(ctx: Context, input: InputStream): ProjectMeta {
+        val id = "imp_" + System.currentTimeMillis()
+        val dest = dir(ctx, id)
+        dest.mkdirs()
+        val buf = ByteArray(1 shl 16)
+        var entries = 0
+        try {
+            val zin = ZipInputStream(BufferedInputStream(input, 1 shl 16))
+            zin.use { zip ->
+                while (true) {
+                    val e: ZipEntry = zip.nextEntry ?: break
+                    val name = e.name.replace('\\', '/')
+                    if (name.contains("..")) throw RuntimeException("Package contains an unsafe path")
+                    val outFile = File(dest, name)
+                    if (e.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        val os = BufferedOutputStream(FileOutputStream(outFile), 1 shl 16)
+                        os.use { stream ->
+                            while (true) {
+                                val n = zip.read(buf)
+                                if (n <= 0) break
+                                stream.write(buf, 0, n)
+                            }
+                        }
+                        entries++
+                    }
+                    zip.closeEntry()
+                }
+            }
+        } catch (e: Exception) {
+            dest.deleteRecursively()
+            throw RuntimeException("This file could not be unpacked: " + (e.message ?: "unknown error"))
+        }
+        if (entries == 0) {
+            dest.deleteRecursively()
+            throw RuntimeException("The package was empty")
+        }
+        // Some tools wrap the package in one extra folder. Unwrap it.
+        if (!File(dest, "project.json").exists()) {
+            val children = dest.listFiles()
+            if (children != null && children.size == 1 && children[0].isDirectory &&
+                File(children[0], "project.json").exists()
+            ) {
+                val inner = children[0]
+                val moved = File(dest.parentFile, id + "_inner")
+                inner.renameTo(moved)
+                dest.deleteRecursively()
+                moved.renameTo(dest)
+            }
+        }
+        val meta = loadMeta(dest)
+        if (meta == null) {
+            dest.deleteRecursively()
+            throw RuntimeException("No project.json inside the package")
+        }
+        if (meta.formatVersion > FORMAT_VERSION) {
+            dest.deleteRecursively()
+            throw RuntimeException("This project was made by a newer version of the app")
+        }
+        if (!pointsFile(dest).exists()) {
+            dest.deleteRecursively()
+            throw RuntimeException("The package has no reconstruction data")
+        }
+        meta.id = id
+        meta.name = meta.name + " (imported)"
+        saveMeta(dest, meta)
+        return meta
+    }
+
+    // --- camera poses ------------------------------------------------------
+
+    fun posesFile(projectDir: File): File = File(projectDir, "cameras/poses.json")
+
+    fun loadPoses(projectDir: File): MutableList<SavedPose> {
+        val out = ArrayList<SavedPose>()
+        val f = posesFile(projectDir)
+        if (!f.exists()) return out
+        try {
+            val arr = JSONObject(f.readText()).optJSONArray("poses") ?: return out
+            for (i in 0 until arr.length()) {
+                out.add(SavedPose.fromJson(arr.getJSONObject(i)))
+            }
+        } catch (e: Exception) {
+            Diag.note("Could not read poses: " + (e.message ?: ""))
+        }
+        return out
+    }
+
+    fun savePoses(projectDir: File, poses: List<SavedPose>) {
+        val arr = JSONArray()
+        for (p in poses) arr.put(p.toJson())
+        val o = JSONObject()
+        o.put("poses", arr)
+        val f = posesFile(projectDir)
+        f.parentFile?.mkdirs()
+        writeAtomic(f, o.toString(1).toByteArray())
+    }
+}
