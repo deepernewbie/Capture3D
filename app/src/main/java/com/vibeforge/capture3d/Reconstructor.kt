@@ -16,9 +16,9 @@ enum class Quality(
     val keyframeAngle: Float,
     val minIntervalMs: Long
 ) {
-    FAST("Fast", 0.035f, 400_000, 3, 160, 220_000, 0.08f, 0.14f, 400),
-    BALANCED("Balanced", 0.025f, 800_000, 2, 140, 350_000, 0.05f, 0.10f, 300),
-    HIGH("High quality", 0.018f, 1_400_000, 1, 120, 500_000, 0.035f, 0.07f, 250);
+    FAST("Fast", 0.035f, 400_000, 3, 100, 220_000, 0.08f, 0.14f, 400),
+    BALANCED("Balanced", 0.025f, 800_000, 2, 60, 350_000, 0.05f, 0.10f, 300),
+    HIGH("High quality", 0.018f, 1_400_000, 1, 40, 500_000, 0.035f, 0.07f, 250);
 
     companion object {
         fun byName(s: String?): Quality = values().firstOrNull { it.name == s } ?: BALANCED
@@ -34,8 +34,6 @@ class DepthJob {
     var depth: ShortArray = ShortArray(0)
     var conf: ByteArray = ByteArray(0)
     var hasConf = false
-    var confRow = 0
-    var confPix = 1
     var dw = 0
     var dh = 0
     var fx = 0f
@@ -64,9 +62,6 @@ class DepthJob {
 
     fun ensureDepth(n: Int) {
         if (depth.size < n) depth = ShortArray(n)
-    }
-
-    fun ensureConf(n: Int) {
         if (conf.size < n) conf = ByteArray(n)
     }
 
@@ -90,6 +85,38 @@ class CaptureStats {
     var guidance = "Point the camera at the scene"
     var elapsedMs = 0L
     var mapFull = false
+
+    // Everything below exists so a failure is readable on the phone itself.
+    var depthW = 0
+    var depthH = 0
+    var sampled = 0
+    var valid = 0
+    var rejZero = 0
+    var rejRange = 0
+    var rejConf = 0
+    var rejEdge = 0
+    var filters = ""
+    var lastProblem = ""
+
+    fun diagnostics(): String {
+        val sb = StringBuilder()
+        sb.append("Depth image: ").append(depthW).append(" x ").append(depthH).append('\n')
+        sb.append("Keyframes accepted: ").append(keyframes)
+        if (dropped > 0) sb.append("  (").append(dropped).append(" dropped)")
+        sb.append('\n')
+        sb.append("Last frame sampled ").append(sampled).append(" pixels, kept ").append(valid).append('\n')
+        sb.append("Rejected — no depth: ").append(rejZero)
+        sb.append(", out of range: ").append(rejRange)
+        sb.append(", low confidence: ").append(rejConf)
+        sb.append(", edge: ").append(rejEdge).append('\n')
+        sb.append("Filters: ").append(filters).append('\n')
+        sb.append("Points fused: ").append(points).append('\n')
+        sb.append("Depth mode: ").append(depthMode).append('\n')
+        if (lastProblem.isNotEmpty()) sb.append("Last problem: ").append(lastProblem).append('\n')
+        val log = Diag.dump()
+        if (log.isNotEmpty()) sb.append("\nLog:\n").append(log)
+        return sb.toString()
+    }
 }
 
 /**
@@ -119,9 +146,34 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
     var originZ = 0f
         private set
 
+    // Filters start strict and loosen themselves if a device produces nothing,
+    // because a capture that silently returns zero points is the worst outcome.
+    @Volatile var confThreshold = quality.minConfidence
+    @Volatile var edgeFilter = true
+    @Volatile var minRangeM = 0.25f
+    @Volatile var maxRangeM = 5.5f
+    private var starvedFrames = 0
+
     @Volatile var lastValidRatio = 0f
     @Volatile var lastNewRatio = 0f
     @Volatile var integrated = 0
+
+    // Per-frame accounting, surfaced in the capture HUD.
+    @Volatile var lastSampled = 0
+    @Volatile var lastValid = 0
+    @Volatile var rejZero = 0
+    @Volatile var rejRange = 0
+    @Volatile var rejConf = 0
+    @Volatile var rejEdge = 0
+
+    fun filterSummary(): String {
+        val sb = StringBuilder()
+        sb.append("confidence ≥ ").append(confThreshold)
+        sb.append(", range ").append(String.format("%.2f", minRangeM))
+        sb.append("–").append(String.format("%.1f", maxRangeM)).append(" m")
+        sb.append(if (edgeFilter) ", edge filter on" else ", edge filter off")
+        return sb.toString()
+    }
 
     // Preview buffer, shared with the GL thread under previewLock.
     val previewLock = Object()
@@ -194,38 +246,48 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         val dw = job.dw
         val dh = job.dh
         val stride = quality.depthStride
-        val minConf = quality.minConfidence
+        val minConf = confThreshold
+        val useEdge = edgeFilter
+        val near = minRangeM
+        val far = maxRangeM
 
-        var total = 0
+        var sampled = 0
         var valid = 0
         var fresh = 0
+        var zero = 0
+        var outRange = 0
+        var lowConf = 0
+        var edgeCut = 0
 
         var v = 0
         while (v < dh) {
             var u = 0
             val rowBase = v * dw
             while (u < dw) {
-                total++
+                sampled++
                 val idx = rowBase + u
                 val mm = d[idx].toInt() and 0xFFFF
-                if (mm == 0) { u += stride; continue }
+                if (mm == 0) { zero++; u += stride; continue }
                 val z = mm * 0.001f
-                if (z < MIN_RANGE || z > MAX_RANGE) { u += stride; continue }
+                if (z < near || z > far) { outRange++; u += stride; continue }
                 var confValue = 255
                 if (job.hasConf) {
-                    val ci = v * job.confRow + u * job.confPix
-                    if (ci >= 0 && ci < c.size) confValue = c[ci].toInt() and 0xFF
-                    if (confValue < minConf) { u += stride; continue }
+                    confValue = c[idx].toInt() and 0xFF
+                    if (confValue < minConf) { lowConf++; u += stride; continue }
                 }
                 // Spatial consistency: drop pixels sitting on a depth discontinuity,
                 // which is where most stretched-out garbage geometry comes from.
-                if (u + stride < dw) {
-                    val n = d[idx + stride].toInt() and 0xFFFF
-                    if (n != 0 && abs(n - mm) > 40 + mm * 0.04f) { u += stride; continue }
-                }
-                if (v + stride < dh) {
-                    val n = d[idx + stride * dw].toInt() and 0xFFFF
-                    if (n != 0 && abs(n - mm) > 40 + mm * 0.04f) { u += stride; continue }
+                if (useEdge) {
+                    var cut = false
+                    if (u + stride < dw) {
+                        val n = d[idx + stride].toInt() and 0xFFFF
+                        if (n != 0 && abs(n - mm) > 40 + mm * 0.04f) cut = true
+                    }
+                    if (!cut && v + stride < dh) {
+                        val n = d[idx + stride * dw].toInt() and 0xFFFF
+                        if (n != 0 && abs(n - mm) > 40 + mm * 0.04f) cut = true
+                    }
+                    if (cut) { edgeCut++; u += stride; continue }
                 }
                 valid++
 
@@ -271,9 +333,46 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
             v += stride
         }
 
-        lastValidRatio = if (total > 0) valid.toFloat() / total else 0f
+        lastSampled = sampled
+        lastValid = valid
+        rejZero = zero
+        rejRange = outRange
+        rejConf = lowConf
+        rejEdge = edgeCut
+        lastValidRatio = if (sampled > 0) valid.toFloat() / sampled else 0f
         lastNewRatio = if (valid > 0) fresh.toFloat() / valid else 0f
         integrated++
+        relaxIfStarved(valid, lowConf, edgeCut, outRange)
+    }
+
+    /**
+     * A capture that quietly produces nothing is useless, and there is no logcat on the
+     * phone to explain it. So when frames keep coming back empty, loosen whichever
+     * filter is doing the rejecting and say so in the HUD.
+     */
+    private fun relaxIfStarved(valid: Int, lowConf: Int, edgeCut: Int, outRange: Int) {
+        if (valid >= 200) {
+            starvedFrames = 0
+            return
+        }
+        starvedFrames++
+        if (starvedFrames < 3) return
+        starvedFrames = 0
+        when {
+            confThreshold > 0 && lowConf > 0 -> {
+                confThreshold = (confThreshold - 30).coerceAtLeast(0)
+                Diag.note("Few points: confidence threshold lowered to $confThreshold")
+            }
+            edgeFilter && edgeCut > 0 -> {
+                edgeFilter = false
+                Diag.note("Few points: edge filter disabled")
+            }
+            maxRangeM < 8f && outRange > 0 -> {
+                minRangeM = 0.1f
+                maxRangeM = 8f
+                Diag.note("Few points: depth range widened to 0.1-8 m")
+            }
+        }
     }
 
     private fun maybeBuildPreview() {
@@ -281,7 +380,7 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         val interval = if (batterySaver) 1600L else 700L
         if (now - lastPreviewMs < interval) return
         lastPreviewMs = now
-        val n = map.snapshot(previewArray, previewMax)
+        val n = synchronized(mapLock) { map.snapshot(previewArray, previewMax) }
         synchronized(previewLock) {
             previewBuffer.clear()
             previewBuffer.put(previewArray, 0, n * 6)
@@ -296,10 +395,5 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         val arr = FloatArray(map.size * 6)
         val n = map.snapshot(arr, map.size)
         Pair(arr, n)
-    }
-
-    companion object {
-        const val MIN_RANGE = 0.25f
-        const val MAX_RANGE = 5.5f
     }
 }

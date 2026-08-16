@@ -83,6 +83,8 @@ class CaptureRenderer(
     private val lastQuat = FloatArray(4)
     private val curQuat = FloatArray(4)
     private var haveLast = false
+    private val framePos = FloatArray(3)
+    private var haveFramePos = false
     private var lastKeyframeMs = 0L
     private var lastFrameMs = 0L
     private var keyframes = 0
@@ -221,6 +223,7 @@ class CaptureRenderer(
             stats.trackingGood = false
             stats.guidance = "Move slowly and point at a textured surface"
             haveLast = false
+            haveFramePos = false
             return
         }
         stats.tracking = "Good"
@@ -236,6 +239,17 @@ class CaptureRenderer(
 
         if (!integrating || finished) return
 
+        // Speed is the displacement since the PREVIOUS FRAME over that frame's interval.
+        // Measuring it against the last keyframe instead latches the gate shut: the
+        // distance keeps growing while the frame interval stays tiny.
+        val speed = if (dt > 0.001f && haveFramePos) {
+            M.dist(px, py, pz, framePos[0], framePos[1], framePos[2]) / dt
+        } else {
+            0f
+        }
+        framePos[0] = px; framePos[1] = py; framePos[2] = pz
+        haveFramePos = true
+
         var moved = 0f
         var rotated = 0f
         if (haveLast) {
@@ -243,9 +257,8 @@ class CaptureRenderer(
             rotated = M.quatAngle(curQuat, lastQuat)
         }
         val sinceKeyframe = now - lastKeyframeMs
-        val speed = if (dt > 0.001f && haveLast) moved / dt else 0f
 
-        if (speed > 1.4f) {
+        if (speed > 2.0f) {
             stats.guidance = "Moving too fast — slow down"
             return
         }
@@ -253,7 +266,7 @@ class CaptureRenderer(
         val due = !haveLast ||
             moved > quality.keyframeDist ||
             rotated > quality.keyframeAngle ||
-            sinceKeyframe > 1500
+            sinceKeyframe > 1000
         if (!due || sinceKeyframe < minIntervalMs) return
 
         if (captureKeyframe(frame, camera)) {
@@ -316,6 +329,8 @@ class CaptureRenderer(
 
             val dw = di.width
             val dh = di.height
+            stats.depthW = dw
+            stats.depthH = dh
             if (dw <= 0 || dh <= 0) return false
 
             val job = rec.obtain()
@@ -324,29 +339,42 @@ class CaptureRenderer(
             job.dh = dh
 
             val dPlane = di.planes[0]
-            val dBuf: ShortBuffer = dPlane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
-            val rowShorts = dPlane.rowStride / 2
-            if (rowShorts == dw) {
-                dBuf.get(job.depth, 0, minOf(job.depth.size, dBuf.remaining()))
-            } else {
-                var row = 0
-                while (row < dh) {
-                    dBuf.position(row * rowShorts)
-                    dBuf.get(job.depth, row * dw, dw)
-                    row++
+            val dBuf: ShortBuffer = dPlane.buffer.duplicate()
+                .order(ByteOrder.nativeOrder()).asShortBuffer()
+            val rowShorts = if (dPlane.rowStride >= 2) dPlane.rowStride / 2 else dw
+            val dLimit = dBuf.limit()
+            var row = 0
+            while (row < dh) {
+                val src = row * rowShorts
+                val dst = row * dw
+                var col = 0
+                while (col < dw) {
+                    val at = src + col
+                    job.depth[dst + col] = if (at < dLimit) dBuf.get(at) else 0
+                    col++
                 }
+                row++
             }
 
             job.hasConf = false
             val ci = confImage
             if (ci != null && ci.width == dw && ci.height == dh) {
                 val cPlane = ci.planes[0]
-                val cBuf = cPlane.buffer
-                val size = cBuf.remaining()
-                job.ensureConf(size)
-                cBuf.get(job.conf, 0, size)
-                job.confRow = cPlane.rowStride
-                job.confPix = cPlane.pixelStride
+                val cBuf = cPlane.buffer.duplicate()
+                val cRow = cPlane.rowStride
+                val cPix = if (cPlane.pixelStride > 0) cPlane.pixelStride else 1
+                val cLimit = cBuf.limit()
+                var r2 = 0
+                while (r2 < dh) {
+                    val dst = r2 * dw
+                    var col = 0
+                    while (col < dw) {
+                        val at = r2 * cRow + col * cPix
+                        job.conf[dst + col] = if (at < cLimit) cBuf.get(at) else 0
+                        col++
+                    }
+                    r2++
+                }
                 job.hasConf = true
             }
 
@@ -358,13 +386,17 @@ class CaptureRenderer(
                 val yP = colorImg.planes[0]
                 val uP = colorImg.planes[1]
                 val vP = colorImg.planes[2]
-                val ySize = yP.buffer.remaining()
-                val uSize = uP.buffer.remaining()
-                val vSize = vP.buffer.remaining()
+                val yBuf = yP.buffer.duplicate()
+                val uBuf = uP.buffer.duplicate()
+                val vBuf = vP.buffer.duplicate()
+                yBuf.rewind(); uBuf.rewind(); vBuf.rewind()
+                val ySize = yBuf.remaining()
+                val uSize = uBuf.remaining()
+                val vSize = vBuf.remaining()
                 job.ensureColor(ySize, uSize, vSize)
-                yP.buffer.get(job.y, 0, ySize)
-                uP.buffer.get(job.u, 0, uSize)
-                vP.buffer.get(job.v, 0, vSize)
+                yBuf.get(job.y, 0, ySize)
+                uBuf.get(job.u, 0, uSize)
+                vBuf.get(job.v, 0, vSize)
                 job.yRow = yP.rowStride
                 job.uRow = uP.rowStride
                 job.vRow = vP.rowStride
@@ -405,7 +437,9 @@ class CaptureRenderer(
             rec.submit(job)
             return true
         } catch (e: Exception) {
-            Diag.note("Keyframe skipped: " + e.javaClass.simpleName + " " + (e.message ?: ""))
+            val problem = e.javaClass.simpleName + " " + (e.message ?: "")
+            stats.lastProblem = problem
+            Diag.note("Keyframe skipped: " + problem)
             return false
         } finally {
             depthImage?.close()
@@ -535,6 +569,13 @@ class CaptureRenderer(
         stats.newRatio = rec.lastNewRatio
         stats.keyframes = keyframes
         stats.dropped = rec.dropped()
+        stats.sampled = rec.lastSampled
+        stats.valid = rec.lastValid
+        stats.rejZero = rec.rejZero
+        stats.rejRange = rec.rejRange
+        stats.rejConf = rec.rejConf
+        stats.rejEdge = rec.rejEdge
+        stats.filters = rec.filterSummary()
         stats.elapsedMs = now - startedMs
         stats.mapFull = rec.map.full
         stats.depthMode = when (depthKind) {

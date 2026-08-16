@@ -33,6 +33,8 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
     private var installRequested = false
     private var permissionRequested = false
     private var batterySaver = false
+    private var preferSmooth = false
+    @Volatile private var latestStats: CaptureStats? = null
 
     private lateinit var projectDir: File
     private lateinit var meta: ProjectMeta
@@ -48,6 +50,7 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
     private lateinit var depthLine: TextView
     private lateinit var pointsLine: TextView
     private lateinit var guidanceLine: TextView
+    private lateinit var diagLine: TextView
     private lateinit var busyLine: TextView
     private lateinit var pauseButton: android.widget.Button
 
@@ -70,6 +73,7 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
         meta = loaded
         quality = Quality.byName(meta.quality)
         batterySaver = intent.getBooleanExtra("batterySaver", false)
+        preferSmooth = intent.getStringExtra("depthSource") == "smooth"
 
         rec = Reconstructor(quality, batterySaver)
         rec.start()
@@ -109,6 +113,9 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
         panel.addView(pointsLine)
         panel.addView(Ui.spacer(this, 6))
         panel.addView(guidanceLine)
+        diagLine = Ui.small(this, "Tap this panel for capture diagnostics")
+        panel.addView(diagLine)
+        panel.setOnClickListener { showDiagnostics() }
         wrap.addView(panel)
 
         val spacer = View(this)
@@ -200,8 +207,9 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
         return try {
             val s = Session(this)
             val config = s.config
-            val raw = s.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)
+            val rawSupported = s.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)
             val auto = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+            val raw = rawSupported && !preferSmooth
             when {
                 raw -> {
                     config.depthMode = Config.DepthMode.RAW_DEPTH_ONLY
@@ -262,6 +270,14 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
         val keyframes = stats.keyframes
         val guidance = stats.guidance
         val dropped = stats.dropped
+        val sampled = stats.sampled
+        val valid = stats.valid
+        val rejConf = stats.rejConf
+        val rejZero = stats.rejZero
+        val rejEdge = stats.rejEdge
+        val depthW = stats.depthW
+        val depthH = stats.depthH
+        latestStats = stats
         ui.post {
             if (finishing) return@post
             trackingLine.text = "Tracking: $tracking"
@@ -269,7 +285,23 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
             depthLine.text = "Depth: $depth · keyframes $keyframes" + if (dropped > 0) " · $dropped skipped" else ""
             pointsLine.text = "Points: " + format(points) + " · " + String.format("%.1f", area) + " m²"
             guidanceLine.text = guidance
+            diagLine.text = if (sampled == 0) {
+                "No depth frame integrated yet · tap for details"
+            } else {
+                depthW.toString() + "x" + depthH + " · kept " + valid + "/" + sampled +
+                    " · empty " + rejZero + " · conf " + rejConf + " · edge " + rejEdge
+            }
         }
+    }
+
+    private fun showDiagnostics() {
+        val stats = latestStats
+        val body = stats?.diagnostics() ?: ("Nothing measured yet.\n\n" + Diag.dump())
+        AlertDialog.Builder(this)
+            .setTitle("Capture diagnostics")
+            .setMessage(body)
+            .setPositiveButton("Close", null)
+            .show()
     }
 
     override fun onPreviewReady(bitmap: Bitmap?) {
@@ -330,7 +362,10 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
         if (rec.map.size == 0) {
             AlertDialog.Builder(this)
                 .setTitle("Nothing captured yet")
-                .setMessage("No geometry has been reconstructed. Keep scanning, or discard this capture.")
+                .setMessage(
+                    "No geometry has been reconstructed.\n\n" +
+                        (latestStats?.diagnostics() ?: Diag.dump())
+                )
                 .setPositiveButton("Keep scanning", null)
                 .setNegativeButton("Discard") { _, _ ->
                     Store.delete(this, meta.id)

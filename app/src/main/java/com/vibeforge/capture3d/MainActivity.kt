@@ -330,6 +330,22 @@ class MainActivity : Activity() {
         saver.setTextColor(Ui.TEXT)
         box.addView(saver)
 
+        box.addView(Ui.spacer(this, 10))
+        box.addView(Ui.label(this, "DEPTH SOURCE"))
+        val depthGroup = RadioGroup(this)
+        val rawBtn = RadioButton(this)
+        rawBtn.text = "Raw depth  ·  sharper, sparser"
+        rawBtn.id = 2001
+        rawBtn.setTextColor(Ui.TEXT)
+        val smoothBtn = RadioButton(this)
+        smoothBtn.text = "Smooth depth  ·  denser, try if raw gives nothing"
+        smoothBtn.id = 2002
+        smoothBtn.setTextColor(Ui.TEXT)
+        depthGroup.addView(rawBtn)
+        depthGroup.addView(smoothBtn)
+        depthGroup.check(2001)
+        box.addView(depthGroup)
+
         AlertDialog.Builder(this)
             .setTitle("New capture")
             .setView(box)
@@ -341,6 +357,7 @@ class MainActivity : Activity() {
                 val i = Intent(this, CaptureActivity::class.java)
                 i.putExtra("projectId", meta.id)
                 i.putExtra("batterySaver", saver.isChecked)
+                i.putExtra("depthSource", if (depthGroup.checkedRadioButtonId == 2002) "smooth" else "raw")
                 startActivity(i)
             }
             .setNegativeButton("Cancel", null)
