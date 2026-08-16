@@ -122,12 +122,23 @@ object GlUtil {
         varying vec3 v_Color;
         varying float v_Depth;
         uniform float u_Alpha;
+        uniform vec3 u_Fog;
+        uniform float u_FogStart;
+        uniform float u_FogRange;
         void main() {
             vec2 d = gl_PointCoord - vec2(0.5, 0.5);
             if (dot(d, d) > 0.25) discard;
-            gl_FragColor = vec4(v_Color, u_Alpha);
+            float f = clamp((v_Depth - u_FogStart) / max(u_FogRange, 0.001), 0.0, 0.65);
+            gl_FragColor = vec4(mix(v_Color, u_Fog, f), u_Alpha);
         }
     """
+
+    /** Sets the haze uniforms on a bound point program. */
+    fun setFog(program: Int, r: Float, g: Float, b: Float, start: Float, range: Float) {
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(program, "u_Fog"), r, g, b)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "u_FogStart"), start)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "u_FogRange"), range)
+    }
 
     const val LINE_VS = """
         uniform mat4 u_MVP;

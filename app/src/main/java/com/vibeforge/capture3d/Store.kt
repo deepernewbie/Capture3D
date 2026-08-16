@@ -80,10 +80,15 @@ class ProjectMeta {
     }
 }
 
-/** Interleaved x, y, z, r, g, b floats plus the bounding box of the cloud. */
+/** Interleaved x, y, z, r, g, b floats plus the bounds of the cloud. */
 class PointData(val data: FloatArray, val count: Int) {
     var minX = 0f; var minY = 0f; var minZ = 0f
     var maxX = 0f; var maxY = 0f; var maxZ = 0f
+
+    // A handful of stray points should not decide where the floor sits or how far the
+    // camera pulls back, so framing uses percentiles rather than the raw extremes.
+    var lowX = 0f; var lowY = 0f; var lowZ = 0f
+    var highX = 0f; var highY = 0f; var highZ = 0f
 
     fun computeBounds() {
         if (count == 0) return
@@ -100,13 +105,49 @@ class PointData(val data: FloatArray, val count: Int) {
             if (z > maxZ) maxZ = z
             i += 6
         }
+        computePercentiles()
     }
 
-    fun centerX(): Float = (minX + maxX) * 0.5f
-    fun centerY(): Float = (minY + maxY) * 0.5f
-    fun centerZ(): Float = (minZ + maxZ) * 0.5f
+    private fun computePercentiles() {
+        val sampleTarget = 20000
+        val stride = if (count > sampleTarget) count / sampleTarget else 1
+        val n = (count + stride - 1) / stride
+        if (n < 20) {
+            lowX = minX; lowY = minY; lowZ = minZ
+            highX = maxX; highY = maxY; highZ = maxZ
+            return
+        }
+        val xs = FloatArray(n)
+        val ys = FloatArray(n)
+        val zs = FloatArray(n)
+        var w = 0
+        var i = 0
+        while (i < count && w < n) {
+            val o = i * 6
+            xs[w] = data[o]; ys[w] = data[o + 1]; zs[w] = data[o + 2]
+            w++
+            i += stride
+        }
+        java.util.Arrays.sort(xs, 0, w)
+        java.util.Arrays.sort(ys, 0, w)
+        java.util.Arrays.sort(zs, 0, w)
+        val lo = (w * 2) / 100
+        val hi = (w * 98) / 100 - 1
+        lowX = xs[lo]; lowY = ys[lo]; lowZ = zs[lo]
+        highX = xs[hi.coerceAtLeast(lo)]
+        highY = ys[hi.coerceAtLeast(lo)]
+        highZ = zs[hi.coerceAtLeast(lo)]
+    }
+
+    fun centerX(): Float = (lowX + highX) * 0.5f
+    fun centerY(): Float = (lowY + highY) * 0.5f
+    fun centerZ(): Float = (lowZ + highZ) * 0.5f
+
+    /** Height of the lowest reliable geometry, used to place the floor grid. */
+    fun floorY(): Float = lowY
+
     fun radius(): Float {
-        val dx = maxX - minX; val dy = maxY - minY; val dz = maxZ - minZ
+        val dx = highX - lowX; val dy = highY - lowY; val dz = highZ - lowZ
         val r = Math.sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat() * 0.5f
         return if (r < 0.5f) 1.5f else r
     }

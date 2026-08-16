@@ -16,7 +16,7 @@ import javax.microedition.khronos.opengles.GL10
  * so interaction stays smooth on large captures.
  */
 class ViewerRenderer(
-    private val points: PointData,
+    private var points: PointData,
     private val trajectory: List<TrajectorySample>,
     private val camera: ViewerCamera,
     private val cb: Callbacks
@@ -58,6 +58,12 @@ class ViewerRenderer(
 
     @Volatile private var poseMarkers: FloatArray? = null
     @Volatile private var poseMarkersDirty = false
+    @Volatile private var pendingPoints: PointData? = null
+
+    /** Swaps in a new cloud; the upload happens on the GL thread. */
+    fun replacePoints(next: PointData) {
+        pendingPoints = next
+    }
 
     private var lastInfoMs = 0L
 
@@ -84,9 +90,17 @@ class ViewerRenderer(
         }
     }
 
+    private fun releasePointBuffers() {
+        val ids = if (lodVbo != 0 && lodVbo != fullVbo) intArrayOf(fullVbo, lodVbo) else intArrayOf(fullVbo)
+        if (fullVbo != 0) GLES20.glDeleteBuffers(ids.size, ids, 0)
+        fullVbo = 0
+        lodVbo = 0
+        lodCount = 0
+    }
+
     private fun uploadPoints() {
         if (points.count == 0) return
-        floorY = points.minY
+        floorY = points.floorY()
 
         val chunk = 65536
         val staging = GlUtil.directFloatBuffer(chunk * 6)
@@ -190,6 +204,13 @@ class ViewerRenderer(
     override fun onDrawFrame(gl: GL10?) {
         try {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+            val next = pendingPoints
+            if (next != null) {
+                pendingPoints = null
+                points = next
+                releasePointBuffers()
+                uploadPoints()
+            }
             if (poseMarkersDirty) uploadPoseMarkers()
 
             val aspect = width.toFloat() / height.toFloat().coerceAtLeast(1f)
@@ -223,6 +244,10 @@ class ViewerRenderer(
         val base = height * 0.010f * pointSizeScale * (if (useLod) 1.6f else 1f)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pointProgram, "u_PointScale"), base)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(pointProgram, "u_Alpha"), 1f)
+        GlUtil.setFog(
+            pointProgram, 0.043f, 0.055f, 0.075f,
+            points.radius() * 0.9f, points.radius() * 3.2f
+        )
         val pos = GLES20.glGetAttribLocation(pointProgram, "a_Position")
         val col = GLES20.glGetAttribLocation(pointProgram, "a_Color")
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)

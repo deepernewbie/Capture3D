@@ -552,7 +552,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
     private fun displayDialog() {
         val r = renderer ?: return
         val items = arrayOf(
-            "Point cloud (available)",
+            "Remove stray points",
             if (r.showGrid) "Hide floor grid" else "Show floor grid",
             if (r.showTrajectory) "Hide capture path" else "Show capture path",
             "Bigger points",
@@ -564,6 +564,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             .setTitle("Display")
             .setItems(items) { _, which ->
                 when (which) {
+                    0 -> cleanupDialog()
                     1 -> r.showGrid = !r.showGrid
                     2 -> r.showTrajectory = !r.showTrajectory
                     3 -> r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
@@ -572,6 +573,76 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                 }
             }
             .show()
+    }
+
+    private fun cleanupDialog() {
+        val strengths = arrayOf("Light", "Medium", "Strong")
+        AlertDialog.Builder(this)
+            .setTitle("Remove stray points")
+            .setItems(strengths) { _, which ->
+                val minNeighbourhood = when (which) {
+                    0 -> 4
+                    1 -> 10
+                    else -> 20
+                }
+                runCleanup(minNeighbourhood)
+            }
+            .show()
+    }
+
+    private fun runCleanup(minNeighbourhood: Int) {
+        val current = points ?: return
+        Ui.toast(this, "Cleaning up…")
+        Thread({
+            val cleaned = try {
+                Cleanup.densityFilter(current, 0.06f, minNeighbourhood)
+            } catch (t: Throwable) {
+                Diag.note("Cleanup failed: " + (t.message ?: ""))
+                null
+            }
+            ui.post {
+                if (cleaned == null) {
+                    Ui.toast(this, "Cleanup failed")
+                    return@post
+                }
+                if (cleaned.count == 0) {
+                    Ui.toast(this, "That strength would remove everything — nothing changed")
+                    return@post
+                }
+                val removed = current.count - cleaned.count
+                points = cleaned
+                renderer?.replacePoints(cleaned)
+                updateStats(cleaned.count)
+                AlertDialog.Builder(this)
+                    .setTitle("Removed " + fmt(removed) + " points")
+                    .setMessage(
+                        fmt(cleaned.count) + " of " + fmt(current.count) +
+                            " points remain. Save this to the project, or keep it in the viewer only?"
+                    )
+                    .setPositiveButton("Save") { _, _ -> saveCleaned(cleaned) }
+                    .setNegativeButton("View only", null)
+                    .show()
+            }
+        }, "cleanup").start()
+    }
+
+    private fun saveCleaned(cleaned: PointData) {
+        val m = meta ?: return
+        Thread({
+            var error: String? = null
+            try {
+                Store.writePoints(projectDir, cleaned.data, cleaned.count, m.voxelSize)
+                m.pointCount = cleaned.count
+                Store.saveMeta(projectDir, m)
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+            }
+            val e = error
+            ui.post {
+                if (e != null) Ui.toast(this, "Save failed: " + e)
+                else Ui.toast(this, "Saved")
+            }
+        }, "save-cleaned").start()
     }
 
     private fun exportDialog() {
@@ -644,8 +715,8 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         val p = points ?: return
         val seconds = m.durationMs / 1000
         val time = String.format("%02d:%02d", seconds / 60, seconds % 60)
-        val sizeX = p.maxX - p.minX
-        val sizeZ = p.maxZ - p.minZ
+        val sizeX = p.highX - p.lowX
+        val sizeZ = p.highZ - p.lowZ
         statsText.text = "Points " + fmt(p.count) + " · drawn " + fmt(rendered) +
             "\nArea " + String.format("%.1f", m.areaM2) + " m² · extent " +
             String.format("%.1f", sizeX) + " × " + String.format("%.1f", sizeZ) + " m" +

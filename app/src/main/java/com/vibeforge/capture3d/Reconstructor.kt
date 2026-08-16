@@ -245,7 +245,9 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         val m = job.cam
         val dw = job.dw
         val dh = job.dh
-        val stride = quality.depthStride
+        // Raw depth images are small (often 160x120). Skipping pixels there throws away
+        // most of the little data there is, so only stride on genuinely large images.
+        val stride = if (dw * dh <= 60_000) 1 else quality.depthStride
         val minConf = confThreshold
         val useEdge = edgeFilter
         val near = minRangeM

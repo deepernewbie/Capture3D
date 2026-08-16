@@ -399,9 +399,14 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
                 while (!saving.compareAndSet(false, true)) Thread.sleep(50)
                 rec.stop()
                 val snap = rec.fullSnapshot()
-                Store.writePoints(projectDir, snap.first, snap.second, quality.voxelSize)
+                // A light pass removes the halo of isolated points around edges and
+                // reflective surfaces. The viewer offers stronger passes.
+                val raw = PointData(snap.first, snap.second)
+                raw.computeBounds()
+                val cleaned = Cleanup.densityFilter(raw, 0.06f, 4)
+                Store.writePoints(projectDir, cleaned.data, cleaned.count, quality.voxelSize)
                 Store.writeTrajectory(projectDir, trajectory)
-                meta.pointCount = snap.second
+                meta.pointCount = cleaned.count
                 meta.areaM2 = rec.map.areaM2()
                 meta.durationMs = duration
                 meta.keyframes = keyframes
