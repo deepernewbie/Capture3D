@@ -30,6 +30,7 @@ class ProjectMeta {
     var quality: String = Quality.BALANCED.name
     var device: String = ""
     var complete: Boolean = false
+    var photos: Int = 0
     var meshStatus: String = "none"
     var gaussianStatus: String = "none"
     var formatVersion: Int = Store.FORMAT_VERSION
@@ -51,6 +52,7 @@ class ProjectMeta {
         o.put("quality", quality)
         o.put("device", device)
         o.put("complete", complete)
+        o.put("photos", photos)
         o.put("meshStatus", meshStatus)
         o.put("gaussianStatus", gaussianStatus)
         return o
@@ -73,6 +75,7 @@ class ProjectMeta {
             m.quality = o.optString("quality", Quality.BALANCED.name)
             m.device = o.optString("device", "")
             m.complete = o.optBoolean("complete", false)
+            m.photos = o.optInt("photos", 0)
             m.meshStatus = o.optString("meshStatus", "none")
             m.gaussianStatus = o.optString("gaussianStatus", "none")
             return m
@@ -82,6 +85,8 @@ class ProjectMeta {
 
 /** Interleaved x, y, z, r, g, b floats plus the bounds of the cloud. */
 class PointData(val data: FloatArray, val count: Int) {
+    /** Optional oriented unit normals, 3 per point. */
+    var normals: FloatArray? = null
     var minX = 0f; var minY = 0f; var minZ = 0f
     var maxX = 0f; var maxY = 0f; var maxZ = 0f
 
@@ -277,14 +282,21 @@ object Store {
 
     fun pointsFile(projectDir: File): File = File(projectDir, "reconstruction/pointcloud.bin")
 
-    fun writePoints(projectDir: File, data: FloatArray, count: Int, voxelSize: Float) {
+    fun writePoints(projectDir: File, data: FloatArray, count: Int, voxelSize: Float) =
+        writePoints(projectDir, data, count, voxelSize, null)
+
+    fun writePoints(
+        projectDir: File, data: FloatArray, count: Int, voxelSize: Float, normals: FloatArray?
+    ) {
+        val withNormals = normals != null && normals.size >= count * 3
+        val recordSize = if (withNormals) 20 else 16
         val header = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
         header.putInt(POINT_MAGIC)
-        header.putInt(FORMAT_VERSION)
+        header.putInt(if (withNormals) 2 else 1)
         header.putInt(count)
         header.putFloat(voxelSize)
         header.putFloat(0f); header.putFloat(0f); header.putFloat(0f)
-        header.putInt(0)
+        header.putInt(recordSize)
 
         val target = pointsFile(projectDir)
         target.parentFile?.mkdirs()
@@ -293,7 +305,7 @@ object Store {
         out.use { stream ->
             stream.write(header.array())
             val chunkPoints = 4096
-            val buf = ByteBuffer.allocate(chunkPoints * 16).order(ByteOrder.LITTLE_ENDIAN)
+            val buf = ByteBuffer.allocate(chunkPoints * recordSize).order(ByteOrder.LITTLE_ENDIAN)
             var i = 0
             while (i < count) {
                 buf.clear()
@@ -308,9 +320,16 @@ object Store {
                     buf.put(((data[o + 4].coerceIn(0f, 1f)) * 255f).toInt().toByte())
                     buf.put(((data[o + 5].coerceIn(0f, 1f)) * 255f).toInt().toByte())
                     buf.put(0)
+                    if (withNormals) {
+                        buf.putInt(
+                            Normals.encodeOct(
+                                normals!![j * 3], normals[j * 3 + 1], normals[j * 3 + 2]
+                            )
+                        )
+                    }
                     j++
                 }
-                stream.write(buf.array(), 0, (end - i) * 16)
+                stream.write(buf.array(), 0, (end - i) * recordSize)
                 i = end
             }
         }
@@ -340,15 +359,18 @@ object Store {
                     Diag.note("pointcloud.bin has an unexpected header")
                     return null
                 }
-                hb.int // version, single version so far
+                val version = hb.int
                 val count = hb.int
                 if (count <= 0) return PointData(FloatArray(0), 0)
+                val hasNormals = version >= 2
+                val recordSize = if (hasNormals) 20 else 16
                 val data = FloatArray(count * 6)
+                val normals = if (hasNormals) FloatArray(count * 3) else null
                 val chunkPoints = 4096
-                val raw = ByteArray(chunkPoints * 16)
+                val raw = ByteArray(chunkPoints * recordSize)
                 var read = 0
                 while (read < count) {
-                    val want = minOf(chunkPoints, count - read) * 16
+                    val want = minOf(chunkPoints, count - read) * recordSize
                     var got = 0
                     while (got < want) {
                         val n = stream.read(raw, got, want - got)
@@ -358,7 +380,7 @@ object Store {
                     if (got < want) break
                     val bb = ByteBuffer.wrap(raw, 0, got).order(ByteOrder.LITTLE_ENDIAN)
                     var k = 0
-                    while (k < got / 16) {
+                    while (k < got / recordSize) {
                         val o = (read + k) * 6
                         data[o] = bb.float
                         data[o + 1] = bb.float
@@ -367,11 +389,15 @@ object Store {
                         data[o + 4] = (bb.get().toInt() and 0xFF) / 255f
                         data[o + 5] = (bb.get().toInt() and 0xFF) / 255f
                         bb.get()
+                        if (normals != null) {
+                            Normals.decodeOct(bb.int, normals, (read + k) * 3)
+                        }
                         k++
                     }
-                    read += got / 16
+                    read += got / recordSize
                 }
                 val pd = PointData(data, read)
+                if (normals != null && read == count) pd.normals = normals
                 pd.computeBounds()
                 pd
             }

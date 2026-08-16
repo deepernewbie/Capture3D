@@ -95,6 +95,7 @@ class CaptureStats {
     var rejRange = 0
     var rejConf = 0
     var rejEdge = 0
+    var rejGrazing = 0
     var filters = ""
     var lastProblem = ""
 
@@ -108,7 +109,8 @@ class CaptureStats {
         sb.append("Rejected — no depth: ").append(rejZero)
         sb.append(", out of range: ").append(rejRange)
         sb.append(", low confidence: ").append(rejConf)
-        sb.append(", edge: ").append(rejEdge).append('\n')
+        sb.append(", edge: ").append(rejEdge)
+        sb.append(", grazing: ").append(rejGrazing).append('\n')
         sb.append("Filters: ").append(filters).append('\n')
         sb.append("Points fused: ").append(points).append('\n')
         sb.append("Depth mode: ").append(depthMode).append('\n')
@@ -186,6 +188,20 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
 
     private var lastPreviewMs = 0L
 
+    // Training views for photometric refinement. Small and few: they exist to correct
+    // colour, not to reconstruct, and they have to survive in memory during a capture.
+    private val keyframeImages = ArrayList<KeyframeImage>()
+    private var colorFramesSeen = 0
+
+    fun keyframeImages(): List<KeyframeImage> = synchronized(keyframeImages) {
+        ArrayList(keyframeImages)
+    }
+
+    fun keyframeImageCount(): Int = synchronized(keyframeImages) { keyframeImages.size }
+    private var filtered = ShortArray(0)
+
+    @Volatile var rejGrazing = 0
+
     fun setOrigin(x: Float, y: Float, z: Float) {
         if (originSet) return
         originX = x; originY = y; originZ = z
@@ -239,8 +255,61 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         }
     }
 
+    /**
+     * Edge preserving smoothing of the depth image before anything is unprojected.
+     *
+     * Depth noise is the dominant source of surface roughness, and averaging it away
+     * in image space is far cheaper than trying to repair the geometry afterwards.
+     * Samples are only mixed with neighbours at a similar depth, so real edges stay
+     * sharp instead of being pulled into a slope.
+     */
+    private fun bilateral(src: ShortArray, dst: ShortArray, dw: Int, dh: Int) {
+        var v = 0
+        while (v < dh) {
+            var u = 0
+            val row = v * dw
+            while (u < dw) {
+                val idx = row + u
+                val centre = src[idx].toInt() and 0xFFFF
+                if (centre == 0) {
+                    dst[idx] = 0
+                    u++
+                    continue
+                }
+                val threshold = 30f + centre * 0.03f
+                var sum = 0f
+                var wsum = 0f
+                var dv = -2
+                while (dv <= 2) {
+                    val vv = v + dv
+                    if (vv in 0 until dh) {
+                        var du = -2
+                        while (du <= 2) {
+                            val uu = u + du
+                            if (uu in 0 until dw) {
+                                val n = src[vv * dw + uu].toInt() and 0xFFFF
+                                if (n != 0 && abs(n - centre) < threshold) {
+                                    val w = SPATIAL[(dv + 2) * 5 + (du + 2)]
+                                    sum += n * w
+                                    wsum += w
+                                }
+                            }
+                            du++
+                        }
+                    }
+                    dv++
+                }
+                dst[idx] = if (wsum > 0f) (sum / wsum).toInt().toShort() else centre.toShort()
+                u++
+            }
+            v++
+        }
+    }
+
     private fun process(job: DepthJob) {
-        val d = job.depth
+        if (filtered.size < job.dw * job.dh) filtered = ShortArray(job.dw * job.dh)
+        bilateral(job.depth, filtered, job.dw, job.dh)
+        val d = filtered
         val c = job.conf
         val m = job.cam
         val dw = job.dw
@@ -260,6 +329,7 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         var outRange = 0
         var lowConf = 0
         var edgeCut = 0
+        var grazing = 0
 
         var v = 0
         while (v < dh) {
@@ -291,12 +361,19 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
                     }
                     if (cut) { edgeCut++; u += stride; continue }
                 }
-                valid++
-
                 // Depth pixel to camera space. ARCore camera space is +X right, +Y up, -Z forward.
                 val xc = (u + 0.5f - job.cx) * z / job.fx
                 val yc = -(v + 0.5f - job.cy) * z / job.fy
                 val zc = -z
+
+                // A surface seen almost edge on is measured badly: the depth ray
+                // travels a long way across the surface within one pixel, so the
+                // sample could be anywhere along it. Weight by how square on it is,
+                // and drop the worst offenders entirely.
+                val incidence = incidence(d, job, u, v, stride, xc, yc, zc)
+                if (incidence < 0.22f) { grazing++; u += stride; continue }
+
+                valid++
 
                 var wx = m[0] * xc + m[4] * yc + m[8] * zc + m[12]
                 var wy = m[1] * xc + m[5] * yc + m[9] * zc + m[13]
@@ -326,6 +403,7 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
                 // Closer, higher-confidence samples carry more weight.
                 var w = 1f / (z * z)
                 if (job.hasConf) w *= confValue / 255f
+                w *= incidence * incidence
                 if (w > 8f) w = 8f
                 if (w < 0.02f) w = 0.02f
 
@@ -335,16 +413,78 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
             v += stride
         }
 
+        collectTrainingView(job)
+
         lastSampled = sampled
         lastValid = valid
         rejZero = zero
         rejRange = outRange
         rejConf = lowConf
         rejEdge = edgeCut
+        rejGrazing = grazing
         lastValidRatio = if (sampled > 0) valid.toFloat() / sampled else 0f
         lastNewRatio = if (valid > 0) fresh.toFloat() / valid else 0f
         integrated++
         relaxIfStarved(valid, lowConf, edgeCut, outRange)
+    }
+
+    /**
+     * Keeps every few frames as a small photo with its camera pose, for later
+     * photometric refinement. Sampling the depth image grid keeps the stored
+     * intrinsics a simple rescale of the ones already used for unprojection.
+     */
+    private fun collectTrainingView(job: DepthJob) {
+        if (!job.hasColor || !originSet) return
+        colorFramesSeen++
+        if (colorFramesSeen % 3 != 1) return
+        synchronized(keyframeImages) {
+            if (keyframeImages.size >= MAX_TRAINING_VIEWS) return
+        }
+        val dw = job.dw
+        val dh = job.dh
+        if (dw <= 0 || dh <= 0) return
+        val targetW = TRAINING_VIEW_WIDTH
+        val targetH = (targetW.toFloat() * dh / dw).toInt().coerceAtLeast(8)
+        val rgb = ByteArray(targetW * targetH * 3)
+        val region = if (job.colorRegionHeight > 0) job.colorRegionHeight else job.ch
+
+        var ty = 0
+        while (ty < targetH) {
+            val v = ty * dh / targetH
+            val cv = (job.colorMinY + v * region / dh).coerceIn(0, job.ch - 1)
+            val uvRow = cv shr 1
+            var tx = 0
+            while (tx < targetW) {
+                val u = tx * dw / targetW
+                val cu = (u * job.cw / dw).coerceIn(0, job.cw - 1)
+                val yi = cv * job.yRow + cu
+                val ui = uvRow * job.uRow + (cu shr 1) * job.uPix
+                val vi = uvRow * job.vRow + (cu shr 1) * job.vPix
+                val at = (ty * targetW + tx) * 3
+                if (yi < job.y.size && ui < job.u.size && vi < job.v.size) {
+                    val yf = (job.y[yi].toInt() and 0xFF) / 255f
+                    val uf = (job.u[ui].toInt() and 0xFF) * 0.872f / 255f - 0.436f
+                    val vf = (job.v[vi].toInt() and 0xFF) * 1.230f / 255f - 0.615f
+                    rgb[at] = ((yf + 1.13983f * vf).coerceIn(0f, 1f) * 255f).toInt().toByte()
+                    rgb[at + 1] = ((yf - 0.39465f * uf - 0.58060f * vf).coerceIn(0f, 1f) * 255f).toInt().toByte()
+                    rgb[at + 2] = ((yf + 2.03211f * uf).coerceIn(0f, 1f) * 255f).toInt().toByte()
+                }
+                tx++
+            }
+            ty++
+        }
+
+        val scaleX = targetW.toFloat() / dw
+        val scaleY = targetH.toFloat() / dh
+        val frame = KeyframeImage(
+            targetW, targetH, rgb,
+            job.fx * scaleX, job.fy * scaleY,
+            job.cx * scaleX, job.cy * scaleY,
+            KeyframeImage.viewFromCameraMatrix(job.cam, originX, originY, originZ)
+        )
+        synchronized(keyframeImages) {
+            if (keyframeImages.size < MAX_TRAINING_VIEWS) keyframeImages.add(frame)
+        }
     }
 
     /**
@@ -397,5 +537,62 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         val arr = FloatArray(map.size * 6)
         val n = map.snapshot(arr, map.size)
         Pair(arr, n)
+    }
+
+    /**
+     * Cosine of the angle between the surface and the view ray, from neighbouring
+     * depth samples. Returns 1 for a surface square on to the camera.
+     */
+    private fun incidence(
+        d: ShortArray, job: DepthJob, u: Int, v: Int, stride: Int,
+        xc: Float, yc: Float, zc: Float
+    ): Float {
+        val dw = job.dw
+        val dh = job.dh
+        val ul = if (u - stride >= 0) u - stride else u
+        val ur = if (u + stride < dw) u + stride else u
+        val vu = if (v - stride >= 0) v - stride else v
+        val vd = if (v + stride < dh) v + stride else v
+        if (ul == ur || vu == vd) return 1f
+
+        val zl = (d[v * dw + ul].toInt() and 0xFFFF) * 0.001f
+        val zr = (d[v * dw + ur].toInt() and 0xFFFF) * 0.001f
+        val zu = (d[vu * dw + u].toInt() and 0xFFFF) * 0.001f
+        val zd = (d[vd * dw + u].toInt() and 0xFFFF) * 0.001f
+        if (zl <= 0f || zr <= 0f || zu <= 0f || zd <= 0f) return 1f
+
+        // Two tangent vectors across the surface, in camera space.
+        val ax = (ur + 0.5f - job.cx) * zr / job.fx - (ul + 0.5f - job.cx) * zl / job.fx
+        val ay = -(v + 0.5f - job.cy) * zr / job.fy + (v + 0.5f - job.cy) * zl / job.fy
+        val az = -zr + zl
+        val bx = (u + 0.5f - job.cx) * zd / job.fx - (u + 0.5f - job.cx) * zu / job.fx
+        val by = -(vd + 0.5f - job.cy) * zd / job.fy + (vu + 0.5f - job.cy) * zu / job.fy
+        val bz = -zd + zu
+
+        var nx = ay * bz - az * by
+        var ny = az * bx - ax * bz
+        var nz = ax * by - ay * bx
+        val nlen = kotlin.math.sqrt(nx * nx + ny * ny + nz * nz)
+        if (nlen < 1e-9f) return 1f
+        nx /= nlen; ny /= nlen; nz /= nlen
+
+        val rlen = kotlin.math.sqrt(xc * xc + yc * yc + zc * zc)
+        if (rlen < 1e-9f) return 1f
+        val cos = -(nx * xc + ny * yc + nz * zc) / rlen
+        return abs(cos).coerceIn(0f, 1f)
+    }
+
+    companion object {
+        const val MAX_TRAINING_VIEWS = 40
+        const val TRAINING_VIEW_WIDTH = 112
+
+        /** 5x5 Gaussian weights, sigma about 1.2 pixels. */
+        private val SPATIAL = floatArrayOf(
+            0.018f, 0.047f, 0.065f, 0.047f, 0.018f,
+            0.047f, 0.120f, 0.166f, 0.120f, 0.047f,
+            0.065f, 0.166f, 0.229f, 0.166f, 0.065f,
+            0.047f, 0.120f, 0.166f, 0.120f, 0.047f,
+            0.018f, 0.047f, 0.065f, 0.047f, 0.018f
+        )
     }
 }

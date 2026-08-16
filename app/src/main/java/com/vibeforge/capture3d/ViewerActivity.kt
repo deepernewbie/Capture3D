@@ -572,6 +572,8 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             "View as… (" + modeName(r.displayMode) + ")",
             if (hasMesh) "Rebuild surface mesh" else "Build surface mesh",
             if (hasSplats) "Rebuild Gaussian splats" else "Build Gaussian splats",
+            "Refine splats from photos",
+            if (points?.normals == null) "Add surface normals" else "Surface normals ready",
             "Remove stray points",
             if (r.showGrid) "Hide floor grid" else "Show floor grid",
             if (r.showTrajectory) "Hide capture path" else "Show capture path",
@@ -585,14 +587,20 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                     0 -> viewAsDialog()
                     1 -> buildSurfaceDialog()
                     2 -> buildSplatsDialog()
-                    3 -> cleanupDialog()
-                    4 -> r.showGrid = !r.showGrid
-                    5 -> r.showTrajectory = !r.showTrajectory
-                    6 -> {
+                    3 -> refineDialog()
+                    4 -> if (points?.normals == null) {
+                        estimateNormals()
+                    } else {
+                        Ui.toast(this, "Normals are already estimated for this capture")
+                    }
+                    5 -> cleanupDialog()
+                    6 -> r.showGrid = !r.showGrid
+                    7 -> r.showTrajectory = !r.showTrajectory
+                    8 -> {
                         r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
                         r.splatSizeScale = (r.splatSizeScale * 1.15f).coerceAtMost(3f)
                     }
-                    7 -> {
+                    9 -> {
                         r.pointSizeScale = (r.pointSizeScale / 1.3f).coerceAtLeast(0.3f)
                         r.splatSizeScale = (r.splatSizeScale / 1.15f).coerceAtLeast(0.4f)
                     }
@@ -626,6 +634,109 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                 r.displayMode = modes[which]
             }
             .show()
+    }
+
+    private fun refineDialog() {
+        if (splats == null) {
+            Ui.toast(this, "Build Gaussian splats first")
+            return
+        }
+        if (!File(projectDir, "cameras/keyframes.json").exists()) {
+            AlertDialog.Builder(this)
+                .setTitle("No photos stored")
+                .setMessage(
+                    "Refinement compares the splats against the small photos taken during " +
+                        "capture, and this project has none. Captures made from this version " +
+                        "onwards store them automatically."
+                )
+                .setPositiveButton("Close", null)
+                .show()
+            return
+        }
+        val options = arrayOf(
+            "Quick  ·  6 photos, 8 passes",
+            "Standard  ·  10 photos, 14 passes",
+            "Thorough  ·  16 photos, 24 passes"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Refine splats from photos")
+            .setItems(options) { _, which ->
+                val views = when (which) {
+                    0 -> 6
+                    1 -> 10
+                    else -> 16
+                }
+                val passes = when (which) {
+                    0 -> 8
+                    1 -> 14
+                    else -> 24
+                }
+                refineSplats(views, passes)
+            }
+            .show()
+    }
+
+    private fun refineSplats(views: Int, passes: Int) {
+        val cloud = splats ?: return
+        val progress = TextView(this)
+        progress.setTextColor(Ui.TEXT)
+        progress.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), 0)
+        progress.text = "Loading photos…"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Refining")
+            .setView(progress)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        Thread({
+            val started = System.currentTimeMillis()
+            var result: SplatRefiner.Result? = null
+            var error: String? = null
+            try {
+                val frames = Keyframes.load(projectDir, views)
+                if (frames.isEmpty()) {
+                    error = "No usable photos were found in this project"
+                } else {
+                    ui.post { progress.text = "Refining against " + frames.size + " photos…" }
+                    result = SplatRefiner.refine(cloud, frames, passes) { line ->
+                        ui.post { progress.text = line }
+                    }
+                    if (result != null) Store.writeSplats(projectDir, cloud)
+                }
+            } catch (t: Throwable) {
+                error = t.javaClass.simpleName + " " + (t.message ?: "")
+                Diag.note("Refinement failed: " + error)
+            }
+            val r = result
+            val e = error
+            val seconds = (System.currentTimeMillis() - started) / 1000f
+            ui.post {
+                dialog.dismiss()
+                if (r == null) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Refinement did not run")
+                        .setMessage(e ?: "Nothing to refine against")
+                        .setPositiveButton("Close", null)
+                        .show()
+                    return@post
+                }
+                renderer?.setSplats(cloud)
+                renderer?.displayMode = 3
+                val reduction = if (r.startLoss > 0f) 100f * (r.startLoss - r.endLoss) / r.startLoss else 0f
+                AlertDialog.Builder(this)
+                    .setTitle("Refined")
+                    .setMessage(
+                        r.frames.toString() + " photos, " + r.iterations + " passes in " +
+                            String.format("%.0f", seconds) + " s\n\n" +
+                            "Photometric error " + String.format("%.5f", r.startLoss) +
+                            " to " + String.format("%.5f", r.endLoss) +
+                            "  (" + String.format("%.0f", reduction) + "% better)"
+                    )
+                    .setPositiveButton("Close", null)
+                    .show()
+            }
+        }, "refiner").start()
     }
 
     private fun buildSplatsDialog() {
@@ -701,20 +812,26 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
 
     private fun buildSurfaceDialog() {
         val options = arrayOf(
-            "Coarse  ·  6 cm, smoothest",
-            "Medium  ·  4.5 cm, recommended",
-            "Fine  ·  3 cm, most detail"
+            "Coarse  ·  5 cm, smoothest",
+            "Medium  ·  3.5 cm, recommended",
+            "Fine  ·  2.5 cm, most detail",
+            "Ultra  ·  1.8 cm, slowest"
         )
         AlertDialog.Builder(this)
             .setTitle("Build surface")
             .setItems(options) { _, which ->
                 val cell = when (which) {
-                    0 -> 0.06f
-                    1 -> 0.045f
-                    else -> 0.03f
+                    0 -> 0.05f
+                    1 -> 0.035f
+                    2 -> 0.025f
+                    else -> 0.018f
                 }
-                val passes = if (which == 0) 2 else 1
-                buildSurface(cell, passes)
+                val smoothing = when (which) {
+                    0 -> 3
+                    1 -> 2
+                    else -> 1
+                }
+                buildSurface(cell, smoothing)
             }
             .show()
     }
@@ -737,8 +854,17 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             var built: Mesh? = null
             var error: String? = null
             try {
-                built = Mesher.build(p, cell, passes, 0.35f) { line ->
-                    ui.post { progress.text = line }
+                val normals = p.normals
+                built = if (normals != null) {
+                    // Signed distance: places vertices at the true zero crossing rather
+                    // than snapping them to whichever cells happened to be occupied.
+                    Mesher.buildSigned(p, normals, cell, passes) { line ->
+                        ui.post { progress.text = line }
+                    }
+                } else {
+                    Mesher.build(p, cell, maxOf(1, passes - 1), 0.35f) { line ->
+                        ui.post { progress.text = line }
+                    }
                 }
                 if (built != null) Store.writeMesh(projectDir, built)
             } catch (t: Throwable) {
@@ -772,6 +898,42 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         }, "mesher").start()
     }
 
+    /** Older captures have no stored normals; this adds them in place. */
+    private fun estimateNormals() {
+        val p = points ?: return
+        val m = meta ?: return
+        val progress = TextView(this)
+        progress.setTextColor(Ui.TEXT)
+        progress.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), 0)
+        progress.text = "Starting…"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Estimating normals")
+            .setView(progress)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+        Thread({
+            var error: String? = null
+            try {
+                val spacing = if (m.voxelSize > 0.001f) m.voxelSize else 0.025f
+                val result = Normals.estimate(p, spacing, trajectory) { line ->
+                    ui.post { progress.text = line }
+                }
+                p.normals = result.first
+                Store.writePoints(projectDir, p.data, p.count, m.voxelSize, result.first)
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+                Diag.note("Normal estimation failed: " + error)
+            }
+            val e = error
+            ui.post {
+                dialog.dismiss()
+                if (e != null) Ui.toast(this, "Failed: " + e)
+                else Ui.toast(this, "Normals added — rebuild the surface for a sharper result")
+            }
+        }, "normals").start()
+    }
+
     private fun cleanupDialog() {
         val strengths = arrayOf("Light", "Medium", "Strong")
         AlertDialog.Builder(this)
@@ -792,7 +954,11 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         Ui.toast(this, "Cleaning up…")
         Thread({
             val cleaned = try {
-                Cleanup.densityFilter(current, 0.06f, minNeighbourhood)
+                Cleanup.densityFilter(
+                    current,
+                    ((meta?.voxelSize ?: 0.025f) * 2.4f).coerceAtLeast(0.04f),
+                    minNeighbourhood
+                )
             } catch (t: Throwable) {
                 Diag.note("Cleanup failed: " + (t.message ?: ""))
                 null

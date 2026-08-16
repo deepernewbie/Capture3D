@@ -31,6 +31,7 @@ class Mesh(
 object Mesher {
 
     private const val MAX_CELLS = 4_000_000
+    private const val MAX_SIGNED_CELLS = 3_000_000
 
     /** The six tetrahedra of a cube, all sharing the 0-6 diagonal. */
     private val TETS = arrayOf(
@@ -46,6 +47,313 @@ object Mesher {
     private val CX = intArrayOf(0, 1, 1, 0, 0, 1, 1, 0)
     private val CY = intArrayOf(0, 0, 1, 1, 0, 0, 1, 1)
     private val CZ = intArrayOf(0, 0, 0, 0, 1, 1, 1, 1)
+
+    /**
+     * Signed distance reconstruction, used whenever the cloud carries oriented normals.
+     *
+     * Each point writes its signed distance along its own normal into the cells around
+     * it, weighted by proximity. The zero crossing of the accumulated field is the
+     * surface. Unlike an occupancy field, this places vertices at a true sub-voxel
+     * position: a wall halfway between two grid planes comes out halfway, instead of
+     * snapping to whichever plane happened to be occupied.
+     *
+     * Cubes with any unobserved corner are skipped, so unscanned space stays open
+     * rather than being closed off with invented geometry.
+     */
+    fun buildSigned(
+        points: PointData,
+        normals: FloatArray,
+        requestedCell: Float,
+        smoothIterations: Int,
+        log: (String) -> Unit
+    ): Mesh? {
+        if (points.count < 100) {
+            log("Not enough points to build a surface")
+            return null
+        }
+        var cell = requestedCell
+        val margin = 4
+        var nx: Int
+        var ny: Int
+        var nz: Int
+        var originX: Float
+        var originY: Float
+        var originZ: Float
+        while (true) {
+            originX = points.lowX - margin * cell
+            originY = points.lowY - margin * cell
+            originZ = points.lowZ - margin * cell
+            nx = ((points.highX - points.lowX) / cell).toInt() + margin * 2
+            ny = ((points.highY - points.lowY) / cell).toInt() + margin * 2
+            nz = ((points.highZ - points.lowZ) / cell).toInt() + margin * 2
+            if (nx < 4) nx = 4
+            if (ny < 4) ny = 4
+            if (nz < 4) nz = 4
+            if (nx.toLong() * ny.toLong() * nz.toLong() <= MAX_SIGNED_CELLS) break
+            cell *= 1.25f
+        }
+        val total = nx * ny * nz
+        log("Signed grid " + nx + "x" + ny + "x" + nz + " at " + String.format("%.0f", cell * 100) + " mm")
+
+        val sdf = FloatArray(total)
+        val weight = FloatArray(total)
+        val truncation = cell * 2.2f
+        val support = cell * 1.8f
+        val span = 2
+
+        var i = 0
+        var reported = 0
+        while (i < points.count) {
+            val o = i * 6
+            val px = points.data[o]
+            val py = points.data[o + 1]
+            val pz = points.data[o + 2]
+            val nxv = normals[i * 3]
+            val nyv = normals[i * 3 + 1]
+            val nzv = normals[i * 3 + 2]
+
+            val gx = ((px - originX) / cell).toInt()
+            val gy = ((py - originY) / cell).toInt()
+            val gz = ((pz - originZ) / cell).toInt()
+
+            var dz = -span
+            while (dz <= span) {
+                val cz = gz + dz
+                if (cz in 0 until nz) {
+                    val wz = originZ + cz * cell
+                    var dy = -span
+                    while (dy <= span) {
+                        val cy = gy + dy
+                        if (cy in 0 until ny) {
+                            val wy = originY + cy * cell
+                            var dx = -span
+                            while (dx <= span) {
+                                val cx = gx + dx
+                                if (cx in 0 until nx) {
+                                    val wx = originX + cx * cell
+                                    val ex = wx - px
+                                    val ey = wy - py
+                                    val ez = wz - pz
+                                    val dist2 = ex * ex + ey * ey + ez * ez
+                                    if (dist2 <= support * support) {
+                                        val signed = ex * nxv + ey * nyv + ez * nzv
+                                        if (signed > -truncation && signed < truncation) {
+                                            val d = sqrt(dist2)
+                                            val w = 1f - d / support
+                                            val at = (cz * ny + cy) * nx + cx
+                                            sdf[at] += signed * w
+                                            weight[at] += w
+                                        }
+                                    }
+                                }
+                                dx++
+                            }
+                        }
+                        dy++
+                    }
+                }
+                dz++
+            }
+            i++
+            if (i - reported > 150000) {
+                reported = i
+                log("Fused " + i + " of " + points.count + " points")
+            }
+        }
+
+        var observed = 0
+        var k = 0
+        while (k < total) {
+            val w = weight[k]
+            if (w > 1e-6f) {
+                sdf[k] /= w
+                observed++
+            } else {
+                sdf[k] = Float.NaN
+            }
+            k++
+        }
+        log("Observed cells: " + observed)
+        if (observed < 50) {
+            log("Too little observed volume to mesh")
+            return null
+        }
+
+        val colors = ColorGrid(points, cell, originX, originY, originZ)
+        var mesh = polygoniseSigned(sdf, nx, ny, nz, cell, originX, originY, originZ, colors)
+        if (mesh == null) {
+            log("No zero crossing found")
+            return null
+        }
+        if (smoothIterations > 0) {
+            log("Smoothing " + mesh.vertexCount + " vertices")
+            mesh = Smoothing.taubin(mesh, smoothIterations)
+        }
+        log("Surface complete")
+        return mesh
+    }
+
+    private fun polygoniseSigned(
+        field: FloatArray, nx: Int, ny: Int, nz: Int, cell: Float,
+        originX: Float, originY: Float, originZ: Float, colors: ColorGrid
+    ): Mesh? {
+        val verts = GrowableFloats(1 shl 16)
+        val norms = GrowableFloats(1 shl 16)
+        val cols = GrowableFloats(1 shl 16)
+        val tris = GrowableInts(1 shl 16)
+        val edgeCache = LongIntMap(1 shl 16)
+
+        val cornerIndex = IntArray(8)
+        val cornerValue = FloatArray(8)
+        val inside = IntArray(4)
+        val outside = IntArray(4)
+        val ring = IntArray(4)
+
+        for (z in 0 until nz - 1) {
+            for (y in 0 until ny - 1) {
+                for (x in 0 until nx - 1) {
+                    var allIn = true
+                    var allOut = true
+                    var known = true
+                    for (c in 0 until 8) {
+                        val at = ((z + CZ[c]) * ny + (y + CY[c])) * nx + (x + CX[c])
+                        cornerIndex[c] = at
+                        val v = field[at]
+                        if (v.isNaN()) {
+                            known = false
+                            break
+                        }
+                        cornerValue[c] = v
+                        // Negative is inside the surface, following the normal outward.
+                        if (v < 0f) allOut = false else allIn = false
+                    }
+                    if (!known || allIn || allOut) continue
+
+                    for (t in TETS) {
+                        var inCount = 0
+                        var outCount = 0
+                        for (m in 0 until 4) {
+                            val c = t[m]
+                            if (cornerValue[c] < 0f) inside[inCount++] = c else outside[outCount++] = c
+                        }
+                        when (inCount) {
+                            0, 4 -> {}
+                            1 -> {
+                                val a = signedVertex(inside[0], outside[0], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                val b = signedVertex(inside[0], outside[1], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                val c2 = signedVertex(inside[0], outside[2], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                tris.add(a); tris.add(b); tris.add(c2)
+                            }
+                            3 -> {
+                                val a = signedVertex(outside[0], inside[0], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                val b = signedVertex(outside[0], inside[1], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                val c2 = signedVertex(outside[0], inside[2], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                tris.add(a); tris.add(b); tris.add(c2)
+                            }
+                            else -> {
+                                ring[0] = signedVertex(inside[0], outside[0], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                ring[1] = signedVertex(inside[0], outside[1], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                ring[2] = signedVertex(inside[1], outside[1], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                ring[3] = signedVertex(inside[1], outside[0], cornerIndex, cornerValue, field, nx, ny, nz, cell, originX, originY, originZ, verts, norms, cols, edgeCache, colors)
+                                tris.add(ring[0]); tris.add(ring[1]); tris.add(ring[2])
+                                tris.add(ring[0]); tris.add(ring[2]); tris.add(ring[3])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val vertexCount = verts.size / 3
+        val triangleCount = tris.size / 3
+        if (vertexCount == 0 || triangleCount == 0) return null
+        return Mesh(
+            verts.trimmed(), norms.trimmed(), cols.trimmed(), tris.trimmedInts(),
+            vertexCount, triangleCount, cell
+        )
+    }
+
+    private fun signedVertex(
+        ca: Int, cb: Int, cornerIndex: IntArray, cornerValue: FloatArray,
+        field: FloatArray, nx: Int, ny: Int, nz: Int, cell: Float,
+        originX: Float, originY: Float, originZ: Float,
+        verts: GrowableFloats, norms: GrowableFloats, cols: GrowableFloats,
+        cache: LongIntMap, colors: ColorGrid
+    ): Int {
+        val ia = cornerIndex[ca]
+        val ib = cornerIndex[cb]
+        val lo = if (ia < ib) ia else ib
+        val hi = if (ia < ib) ib else ia
+        val key = lo.toLong() * 4_500_000L + hi.toLong()
+        val cached = cache.get(key)
+        if (cached >= 0) return cached
+
+        val va = cornerValue[ca]
+        val vb = cornerValue[cb]
+        // The zero crossing, which is where the sub-voxel accuracy comes from.
+        var t = if (vb != va) (0f - va) / (vb - va) else 0.5f
+        if (t < 0f) t = 0f
+        if (t > 1f) t = 1f
+
+        val ax = ia % nx
+        val ay = (ia / nx) % ny
+        val az = ia / (nx * ny)
+        val bx = ib % nx
+        val by = (ib / nx) % ny
+        val bz = ib / (nx * ny)
+
+        val px = originX + (ax + (bx - ax) * t) * cell
+        val py = originY + (ay + (by - ay) * t) * cell
+        val pz = originZ + (az + (bz - az) * t) * cell
+
+        val n = FloatArray(3)
+        val n2 = FloatArray(3)
+        gradientSafe(field, nx, ny, nz, ax, ay, az, n)
+        gradientSafe(field, nx, ny, nz, bx, by, bz, n2)
+        var gx = n[0] + (n2[0] - n[0]) * t
+        var gy = n[1] + (n2[1] - n[1]) * t
+        var gz = n[2] + (n2[2] - n[2]) * t
+        val len = sqrt(gx * gx + gy * gy + gz * gz)
+        if (len > 1e-6f) {
+            // Distance rises outward, so the gradient already points out.
+            gx /= len; gy /= len; gz /= len
+        } else {
+            gx = 0f; gy = 1f; gz = 0f
+        }
+
+        val index = verts.size / 3
+        verts.add(px); verts.add(py); verts.add(pz)
+        norms.add(gx); norms.add(gy); norms.add(gz)
+        colors.sample(px, py, pz, cols)
+        cache.put(key, index)
+        return index
+    }
+
+    /** Central difference that ignores unobserved neighbours. */
+    private fun gradientSafe(field: FloatArray, nx: Int, ny: Int, nz: Int, x: Int, y: Int, z: Int, out: FloatArray) {
+        out[0] = axisDelta(field, nx, ny, nz, x, y, z, 1, 0, 0)
+        out[1] = axisDelta(field, nx, ny, nz, x, y, z, 0, 1, 0)
+        out[2] = axisDelta(field, nx, ny, nz, x, y, z, 0, 0, 1)
+    }
+
+    private fun axisDelta(
+        field: FloatArray, nx: Int, ny: Int, nz: Int,
+        x: Int, y: Int, z: Int, dx: Int, dy: Int, dz: Int
+    ): Float {
+        val cx = x + dx; val cy = y + dy; val cz = z + dz
+        val mx = x - dx; val my = y - dy; val mz = z - dz
+        val here = field[(z * ny + y) * nx + x]
+        var plus = here
+        var minus = here
+        if (cx in 0 until nx && cy in 0 until ny && cz in 0 until nz) {
+            val v = field[(cz * ny + cy) * nx + cx]
+            if (!v.isNaN()) plus = v
+        }
+        if (mx in 0 until nx && my in 0 until ny && mz in 0 until nz) {
+            val v = field[(mz * ny + my) * nx + mx]
+            if (!v.isNaN()) minus = v
+        }
+        return plus - minus
+    }
 
     fun build(
         points: PointData,
@@ -425,21 +733,26 @@ object Mesher {
 
         private val tmp = FloatArray(3)
 
-        /** Looks in the containing cell, then widens by one cell before giving up. */
+        /**
+         * Inverse distance weighting across the neighbouring cells. A flat average
+         * blurs texture across cell boundaries; weighting by proximity keeps edges
+         * such as a skirting board or a leaf against sky reasonably crisp.
+         */
         fun sample(x: Float, y: Float, z: Float, out: GrowableFloats) {
-            if (lookup(x, y, z, tmp)) {
-                out.add(tmp[0]); out.add(tmp[1]); out.add(tmp[2])
-                return
-            }
-            var rs = 0f; var gs = 0f; var bs = 0f; var found = 0
+            var rs = 0f; var gs = 0f; var bs = 0f; var wsum = 0f
             var dx = -1
             while (dx <= 1) {
                 var dy = -1
                 while (dy <= 1) {
                     var dz = -1
                     while (dz <= 1) {
-                        if (lookup(x + dx * cell, y + dy * cell, z + dz * cell, tmp)) {
-                            rs += tmp[0]; gs += tmp[1]; bs += tmp[2]; found++
+                        val sx = x + dx * cell
+                        val sy = y + dy * cell
+                        val sz = z + dz * cell
+                        if (lookup(sx, sy, sz, tmp)) {
+                            val d2 = (dx * dx + dy * dy + dz * dz).toFloat()
+                            val w = 1f / (0.25f + d2)
+                            rs += tmp[0] * w; gs += tmp[1] * w; bs += tmp[2] * w; wsum += w
                         }
                         dz++
                     }
@@ -447,8 +760,8 @@ object Mesher {
                 }
                 dx++
             }
-            if (found > 0) {
-                out.add(rs / found); out.add(gs / found); out.add(bs / found)
+            if (wsum > 0f) {
+                out.add(rs / wsum); out.add(gs / wsum); out.add(bs / wsum)
             } else {
                 out.add(0.72f); out.add(0.73f); out.add(0.76f)
             }

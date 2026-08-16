@@ -403,9 +403,20 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
                 // reflective surfaces. The viewer offers stronger passes.
                 val raw = PointData(snap.first, snap.second)
                 raw.computeBounds()
-                val cleaned = Cleanup.densityFilter(raw, 0.06f, 4)
-                Store.writePoints(projectDir, cleaned.data, cleaned.count, quality.voxelSize)
+                val cell = (quality.voxelSize * 2.4f).coerceAtLeast(0.04f)
+                val cleaned = Cleanup.densityFilter(raw, cell, 4)
+                // Oriented normals are computed once here and travel with the cloud,
+                // because the surface builder, the splat fitter and every external tool
+                // all produce better results with them than without.
+                val normals = Normals.estimate(
+                    cleaned, quality.voxelSize, trajectory
+                ) { }.first
+                Store.writePoints(
+                    projectDir, cleaned.data, cleaned.count, quality.voxelSize, normals
+                )
                 Store.writeTrajectory(projectDir, trajectory)
+                Keyframes.save(projectDir, rec.keyframeImages())
+                meta.photos = rec.keyframeImageCount()
                 meta.pointCount = cleaned.count
                 meta.areaM2 = rec.map.areaM2()
                 meta.durationMs = duration

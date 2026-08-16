@@ -97,6 +97,7 @@ object Gaussians {
         val radius = spacing * 2.6f
         log("Indexing " + points.count + " points")
         val grid = PointGrid(points, radius)
+        val supplied = points.normals
 
         val stride = if (points.count > maxSplats) (points.count + maxSplats - 1) / maxSplats else 1
         val estimated = (points.count + stride - 1) / stride
@@ -119,7 +120,10 @@ object Gaussians {
         var reported = 0
         while (i < points.count) {
             if (written >= estimated) break
-            val found = grid.neighbours(i, neighbours)
+            val found = grid.query(
+                points.data[i * 6], points.data[i * 6 + 1], points.data[i * 6 + 2],
+                radius, neighbours
+            )
             // A point with almost nothing around it cannot describe a surface.
             if (found < 5) {
                 skipped++
@@ -127,16 +131,24 @@ object Gaussians {
                 continue
             }
 
+            val selfX = points.data[i * 6]
+            val selfY = points.data[i * 6 + 1]
+            val selfZ = points.data[i * 6 + 2]
+
             var cx = 0.0; var cy = 0.0; var cz = 0.0
-            var cr = 0.0; var cg = 0.0; var cb = 0.0
+            var spacingSum = 0.0
             for (k in 0 until found) {
                 val o = neighbours[k] * 6
                 cx += points.data[o]; cy += points.data[o + 1]; cz += points.data[o + 2]
-                cr += points.data[o + 3]; cg += points.data[o + 4]; cb += points.data[o + 5]
+                val ex = points.data[o] - selfX
+                val ey = points.data[o + 1] - selfY
+                val ez = points.data[o + 2] - selfZ
+                spacingSum += sqrt((ex * ex + ey * ey + ez * ez).toDouble())
             }
             val inv = 1.0 / found
             cx *= inv; cy *= inv; cz *= inv
-            cr *= inv; cg *= inv; cb *= inv
+            // Mean distance to the neighbours sets how big this splat should be.
+            val meanDist = (spacingSum * inv).toFloat().coerceAtLeast(spacing * 0.2f)
 
             java.util.Arrays.fill(cov, 0.0)
             for (k in 0 until found) {
@@ -153,29 +165,46 @@ object Gaussians {
 
             jacobiEigen(cov, eigenValues, eigenVectors)
 
-            // Eigenvalues descending, so axis 2 is the surface normal.
-            var s0 = sqrt(maxOf(eigenValues[0], 1e-10)).toFloat()
-            var s1 = sqrt(maxOf(eigenValues[1], 1e-10)).toFloat()
-            var s2 = sqrt(maxOf(eigenValues[2], 1e-10)).toFloat()
+            // Sizing from the eigenvalues directly makes discs as wide as the whole
+            // neighbourhood, which smears texture. Sizing from the mean neighbour
+            // distance makes them just overlap, which is what reads as a crisp surface.
+            val base = (meanDist * 0.45f).coerceIn(spacing * 0.18f, spacing * 1.1f)
+            val ratio = if (eigenValues[0] > 1e-12) {
+                sqrt(eigenValues[1] / eigenValues[0]).toFloat().coerceIn(0.45f, 1f)
+            } else {
+                1f
+            }
+            val s0 = base
+            val s1 = base * ratio
+            val s2 = (base * flatness).coerceAtLeast(spacing * 0.04f)
 
-            val maxAxis = spacing * 1.6f
-            val minAxis = spacing * 0.35f
-            s0 = s0.coerceIn(minAxis, maxAxis)
-            s1 = s1.coerceIn(minAxis, maxAxis)
-            s2 = s2.coerceIn(spacing * 0.05f, maxAxis * flatness)
-
-            matrixToQuaternion(eigenVectors, quat)
+            // Prefer the oriented multi-view normal when the cloud carries one: it is
+            // averaged over every observation, so it beats a local fit of this patch.
+            if (supplied != null) {
+                frameFromNormal(
+                    supplied[i * 3], supplied[i * 3 + 1], supplied[i * 3 + 2],
+                    eigenVectors, quat
+                )
+            } else {
+                matrixToQuaternion(eigenVectors, quat)
+            }
 
             val at3 = written * 3
             pos[at3] = points.data[i * 6]
             pos[at3 + 1] = points.data[i * 6 + 1]
             pos[at3 + 2] = points.data[i * 6 + 2]
             scale[at3] = s0; scale[at3 + 1] = s1; scale[at3 + 2] = s2
-            color[at3] = cr.toFloat(); color[at3 + 1] = cg.toFloat(); color[at3 + 2] = cb.toFloat()
+            // The point's own colour, not the neighbourhood average: voxel fusion has
+            // already averaged every observation of this spot, so averaging again only
+            // throws away texture.
+            color[at3] = points.data[i * 6 + 3]
+            color[at3 + 1] = points.data[i * 6 + 4]
+            color[at3 + 2] = points.data[i * 6 + 5]
             rot[written * 4] = quat[0]; rot[written * 4 + 1] = quat[1]
             rot[written * 4 + 2] = quat[2]; rot[written * 4 + 3] = quat[3]
-            // Well supported neighbourhoods get to be more solid.
-            opacity[written] = (0.35f + 0.05f * found).coerceAtMost(0.95f)
+            // Sorted blending stacks many discs, so near opaque splats keep the result
+            // crisp; only poorly supported ones are allowed to be faint.
+            opacity[written] = (0.55f + 0.06f * (found - 5)).coerceIn(0.45f, 0.98f)
             written++
 
             i += stride
@@ -198,6 +227,55 @@ object Gaussians {
             color.copyOf(written * 3),
             opacity.copyOf(written)
         )
+    }
+
+    /**
+     * Builds a rotation whose third axis is the supplied normal and whose first axis
+     * follows the dominant in-plane direction, so anisotropic discs still line up with
+     * the local structure.
+     */
+    fun frameFromNormal(nx: Float, ny: Float, nz: Float, eigenVectors: DoubleArray, out: FloatArray) {
+        var n0 = nx; var n1 = ny; var n2 = nz
+        val nlen = sqrt((n0 * n0 + n1 * n1 + n2 * n2).toDouble()).toFloat()
+        if (nlen < 1e-6f) {
+            matrixToQuaternion(eigenVectors, out)
+            return
+        }
+        n0 /= nlen; n1 /= nlen; n2 /= nlen
+
+        // Largest eigenvector, projected into the plane of the normal.
+        var e0 = eigenVectors[0].toFloat()
+        var e1 = eigenVectors[3].toFloat()
+        var e2 = eigenVectors[6].toFloat()
+        val dot = e0 * n0 + e1 * n1 + e2 * n2
+        e0 -= dot * n0; e1 -= dot * n1; e2 -= dot * n2
+        var elen = sqrt((e0 * e0 + e1 * e1 + e2 * e2).toDouble()).toFloat()
+        if (elen < 1e-5f) {
+            // Degenerate: pick any axis that is not parallel to the normal.
+            if (Math.abs(n0) < 0.9f) {
+                e0 = 1f - n0 * n0; e1 = -n0 * n1; e2 = -n0 * n2
+            } else {
+                e0 = -n1 * n0; e1 = 1f - n1 * n1; e2 = -n1 * n2
+            }
+            elen = sqrt((e0 * e0 + e1 * e1 + e2 * e2).toDouble()).toFloat()
+            if (elen < 1e-6f) {
+                out[0] = 0f; out[1] = 0f; out[2] = 0f; out[3] = 1f
+                return
+            }
+        }
+        e0 /= elen; e1 /= elen; e2 /= elen
+
+        // Third axis completes a right handed frame.
+        val f0 = n1 * e2 - n2 * e1
+        val f1 = n2 * e0 - n0 * e2
+        val f2 = n0 * e1 - n1 * e0
+
+        val m = doubleArrayOf(
+            e0.toDouble(), f0.toDouble(), n0.toDouble(),
+            e1.toDouble(), f1.toDouble(), n1.toDouble(),
+            e2.toDouble(), f2.toDouble(), n2.toDouble()
+        )
+        matrixToQuaternion(m, out)
     }
 
     /**
@@ -373,100 +451,4 @@ object Gaussians {
 
     fun sigmoid(x: Float): Float = 1f / (1f + exp(-x))
 
-    /** Uniform grid over the points, for neighbourhood queries during fitting. */
-    private class PointGrid(val points: PointData, val cell: Float) {
-        private val capacity: Int
-        private val mask: Int
-        private val keys: LongArray
-        private val heads: IntArray
-        private val next: IntArray
-
-        init {
-            var c = 1 shl 12
-            while (c < points.count * 2 && c < (1 shl 23)) c = c shl 1
-            capacity = c
-            mask = capacity - 1
-            keys = LongArray(capacity)
-            heads = IntArray(capacity)
-            next = IntArray(points.count)
-            java.util.Arrays.fill(heads, -1)
-            var i = 0
-            while (i < points.count) {
-                val o = i * 6
-                val slot = slotFor(key(points.data[o], points.data[o + 1], points.data[o + 2]))
-                next[i] = heads[slot]
-                heads[slot] = i
-                i++
-            }
-        }
-
-        private fun key(x: Float, y: Float, z: Float): Long {
-            val ix = floor(x / cell).toInt() + 1048576
-            val iy = floor(y / cell).toInt() + 1048576
-            val iz = floor(z / cell).toInt() + 1048576
-            return (ix.toLong() shl 42) or (iy.toLong() shl 21) or iz.toLong()
-        }
-
-        private fun slotFor(k: Long): Int {
-            var h = k * -7046029254386353131L
-            h = h xor (h ushr 32)
-            var i = h.toInt() and mask
-            while (true) {
-                if (heads[i] == -1 && keys[i] == 0L) {
-                    keys[i] = k + 1
-                    return i
-                }
-                if (keys[i] == k + 1) return i
-                i = (i + 1) and mask
-            }
-        }
-
-        private fun findSlot(k: Long): Int {
-            var h = k * -7046029254386353131L
-            h = h xor (h ushr 32)
-            var i = h.toInt() and mask
-            while (true) {
-                if (keys[i] == 0L) return -1
-                if (keys[i] == k + 1) return i
-                i = (i + 1) and mask
-            }
-        }
-
-        /** Points within one cell radius of point [index]. Returns how many were found. */
-        fun neighbours(index: Int, out: IntArray): Int {
-            val o = index * 6
-            val px = points.data[o]
-            val py = points.data[o + 1]
-            val pz = points.data[o + 2]
-            val r2 = cell * cell
-            var found = 0
-            var dx = -1
-            while (dx <= 1) {
-                var dy = -1
-                while (dy <= 1) {
-                    var dz = -1
-                    while (dz <= 1) {
-                        val slot = findSlot(key(px + dx * cell, py + dy * cell, pz + dz * cell))
-                        if (slot >= 0) {
-                            var p = heads[slot]
-                            while (p != -1 && found < out.size) {
-                                val q = p * 6
-                                val ex = points.data[q] - px
-                                val ey = points.data[q + 1] - py
-                                val ez = points.data[q + 2] - pz
-                                if (ex * ex + ey * ey + ez * ez <= r2) {
-                                    out[found++] = p
-                                }
-                                p = next[p]
-                            }
-                        }
-                        dz++
-                    }
-                    dy++
-                }
-                dx++
-            }
-            return found
-        }
-    }
 }
