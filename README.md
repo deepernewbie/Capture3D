@@ -16,12 +16,18 @@ OpenGL ES 2.0, one dependency beyond AndroidX: ARCore.
 - **Export** — PLY (binary, coloured), OBJ (coloured points), GLB (glTF 2.0 POINTS), and
   the full project package. Sharing goes through the system share sheet.
 
+- **Surface** — Display > Build surface turns the cloud into a smooth triangle mesh with
+  per-vertex normals and colours. Occupancy field, blurred, polygonised with marching
+  tetrahedra. Coarse / Medium / Fine presets. The mesh is stored in the project and
+  reloads with it.
+- **Getting files off the phone** — every export offers Save to device (writes through the
+  system file picker, so it lands in Downloads or wherever you choose) as well as Share.
+
 ## Not in this build
 
-Mesh reconstruction, textured mesh export, and Gaussian splatting are deliberately left
-for the next phase. The viewer names them and says so rather than hiding the gap. The
-capture already stores what those stages need: per-keyframe poses, the camera trajectory,
-depth-derived geometry and a stable local coordinate frame.
+Gaussian splatting is deliberately left for the next phase. The capture already stores
+what it needs: per-keyframe poses, the camera trajectory, depth-derived geometry and a
+stable local coordinate frame.
 
 ## Build
 

@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
 
     private var arSupported = false
+    private var pendingSave: File? = null
     private var capabilitySummary = "Checking device…"
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -273,21 +274,79 @@ class MainActivity : Activity() {
                         .setPositiveButton("Close", null)
                         .show()
                 } else {
-                    try {
-                        val uri = androidx.core.content.FileProvider.getUriForFile(
-                            this, "com.vibeforge.capture3d.files", f
-                        )
-                        val send = Intent(Intent.ACTION_SEND)
-                        send.type = "application/octet-stream"
-                        send.putExtra(Intent.EXTRA_STREAM, uri)
-                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        startActivity(Intent.createChooser(send, "Share " + f.name))
-                    } catch (ex: Exception) {
-                        Ui.toast(this, "Saved at " + f.absolutePath)
-                    }
+                    deliver(f)
                 }
             }
         }, "export-package").start()
+    }
+
+    private fun deliver(file: File) {
+        val sizeMb = file.length() / (1024f * 1024f)
+        AlertDialog.Builder(this)
+            .setTitle(file.name)
+            .setMessage(String.format("%.1f MB ready.", sizeMb))
+            .setPositiveButton("Save to device") { _, _ -> saveToDevice(file) }
+            .setNegativeButton("Share") { _, _ ->
+                try {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        this, "com.vibeforge.capture3d.files", file
+                    )
+                    val send = Intent(Intent.ACTION_SEND)
+                    send.type = "application/octet-stream"
+                    send.putExtra(Intent.EXTRA_STREAM, uri)
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    startActivity(Intent.createChooser(send, "Share " + file.name))
+                } catch (ex: Exception) {
+                    Ui.toast(this, "Saved at " + file.absolutePath)
+                }
+            }
+            .setNeutralButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveToDevice(file: File) {
+        pendingSave = file
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "application/octet-stream"
+        intent.putExtra(Intent.EXTRA_TITLE, file.name)
+        try {
+            startActivityForResult(intent, 300)
+        } catch (e: Exception) {
+            Ui.toast(this, "No file manager available")
+            pendingSave = null
+        }
+    }
+
+    private fun copyToUri(source: File, uri: android.net.Uri) {
+        Thread({
+            var error: String? = null
+            try {
+                val out = contentResolver.openOutputStream(uri)
+                if (out == null) {
+                    error = "Could not open the destination"
+                } else {
+                    out.use { stream ->
+                        val input = java.io.BufferedInputStream(java.io.FileInputStream(source), 1 shl 16)
+                        input.use { src ->
+                            val buf = ByteArray(1 shl 16)
+                            while (true) {
+                                val n = src.read(buf)
+                                if (n <= 0) break
+                                stream.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+            }
+            val e = error
+            ui.post {
+                if (e != null) Ui.toast(this, "Save failed: " + e)
+                else Ui.toast(this, "Saved " + source.name)
+            }
+        }, "save-to-device").start()
     }
 
     // --- new capture -------------------------------------------------------
@@ -385,6 +444,13 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 300) {
+            val source = pendingSave
+            pendingSave = null
+            val target = data?.data
+            if (resultCode == RESULT_OK && source != null && target != null) copyToUri(source, target)
+            return
+        }
         if (requestCode != 200 || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         Ui.toast(this, "Importing…")

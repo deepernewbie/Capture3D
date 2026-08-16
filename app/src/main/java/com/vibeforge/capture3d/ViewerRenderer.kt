@@ -28,12 +28,32 @@ class ViewerRenderer(
     }
 
     @Volatile var interacting = false
+    /** 0 points only, 1 surface only, 2 both. */
+    @Volatile var displayMode = 0
     @Volatile var showGrid = true
     @Volatile var showTrajectory = true
     @Volatile var pointSizeScale = 1f
 
     private var pointProgram = 0
     private var lineProgram = 0
+    private var meshProgram = 0
+
+    private var meshVbo = 0
+    private var meshIbo = 0
+    private var meshIndexCount = 0
+    private var meshDrawCount = 0
+    private var meshIndexed = false
+    private var uintIndicesSupported = false
+    @Volatile private var pendingMesh: Mesh? = null
+    @Volatile private var meshLoaded = false
+
+    /** Hands a new surface to the GL thread; upload happens on the next frame. */
+    fun setMesh(mesh: Mesh?) {
+        pendingMesh = mesh
+        if (mesh == null) meshLoaded = false
+    }
+
+    fun hasMesh(): Boolean = meshLoaded
 
     private var fullVbo = 0
     private var lodVbo = 0
@@ -82,6 +102,9 @@ class ViewerRenderer(
             GLES20.glEnable(GLES20.GL_DEPTH_TEST)
             pointProgram = GlUtil.program(GlUtil.POINT_VS, GlUtil.POINT_FS)
             lineProgram = GlUtil.program(GlUtil.LINE_VS, GlUtil.LINE_FS)
+            meshProgram = GlUtil.program(GlUtil.MESH_VS, GlUtil.MESH_FS)
+            val ext = GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: ""
+            uintIndicesSupported = ext.contains("element_index_uint")
             uploadPoints()
             buildGrid()
             buildTrajectory()
@@ -211,6 +234,11 @@ class ViewerRenderer(
                 releasePointBuffers()
                 uploadPoints()
             }
+            val nextMesh = pendingMesh
+            if (nextMesh != null) {
+                pendingMesh = null
+                uploadMesh(nextMesh)
+            }
             if (poseMarkersDirty) uploadPoseMarkers()
 
             val aspect = width.toFloat() / height.toFloat().coerceAtLeast(1f)
@@ -223,7 +251,9 @@ class ViewerRenderer(
 
             drawGrid()
             drawTrajectory()
-            val drawn = drawPoints()
+            var drawn = 0
+            if (displayMode != 1 || !meshLoaded) drawn = drawPoints()
+            if (displayMode != 0 && meshLoaded) drawMesh()
             drawPoseMarkers()
             reportInfo(drawn)
             grabThumbnail()
@@ -260,6 +290,130 @@ class ViewerRenderer(
         GLES20.glDisableVertexAttribArray(col)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         return count
+    }
+
+    /**
+     * Interleaves the mesh into one buffer. GLES 2.0 only guarantees 16-bit indices,
+     * so on a device without the uint index extension the triangles are expanded to a
+     * plain vertex list instead of silently drawing garbage.
+     */
+    private fun uploadMesh(mesh: Mesh) {
+        releaseMeshBuffers()
+        val useIndices = uintIndicesSupported
+        val chunk = 4096
+
+        if (useIndices) {
+            meshVbo = GlUtil.createBuffer()
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, meshVbo)
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, mesh.vertexCount * 36, null, GLES20.GL_STATIC_DRAW)
+            val staging = GlUtil.directFloatBuffer(chunk * 9)
+            var i = 0
+            while (i < mesh.vertexCount) {
+                val n = minOf(chunk, mesh.vertexCount - i)
+                staging.clear()
+                var j = 0
+                while (j < n) {
+                    val v = (i + j) * 3
+                    staging.put(mesh.positions[v]); staging.put(mesh.positions[v + 1]); staging.put(mesh.positions[v + 2])
+                    staging.put(mesh.normals[v]); staging.put(mesh.normals[v + 1]); staging.put(mesh.normals[v + 2])
+                    staging.put(mesh.colors[v]); staging.put(mesh.colors[v + 1]); staging.put(mesh.colors[v + 2])
+                    j++
+                }
+                staging.position(0)
+                GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, i * 36, n * 36, staging)
+                i += n
+            }
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+
+            meshIbo = GlUtil.createBuffer()
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, meshIbo)
+            val idxBytes = mesh.indices.size * 4
+            GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, idxBytes, null, GLES20.GL_STATIC_DRAW)
+            val ib = java.nio.ByteBuffer.allocateDirect(chunk * 4)
+                .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer()
+            i = 0
+            while (i < mesh.indices.size) {
+                val n = minOf(chunk, mesh.indices.size - i)
+                ib.clear()
+                ib.put(mesh.indices, i, n)
+                ib.position(0)
+                GLES20.glBufferSubData(GLES20.GL_ELEMENT_ARRAY_BUFFER, i * 4, n * 4, ib)
+                i += n
+            }
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+            meshIndexCount = mesh.indices.size
+            meshIndexed = true
+        } else {
+            val verts = mesh.indices.size
+            meshVbo = GlUtil.createBuffer()
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, meshVbo)
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, verts * 36, null, GLES20.GL_STATIC_DRAW)
+            val staging = GlUtil.directFloatBuffer(chunk * 9)
+            var i = 0
+            while (i < verts) {
+                val n = minOf(chunk, verts - i)
+                staging.clear()
+                var j = 0
+                while (j < n) {
+                    val v = mesh.indices[i + j] * 3
+                    staging.put(mesh.positions[v]); staging.put(mesh.positions[v + 1]); staging.put(mesh.positions[v + 2])
+                    staging.put(mesh.normals[v]); staging.put(mesh.normals[v + 1]); staging.put(mesh.normals[v + 2])
+                    staging.put(mesh.colors[v]); staging.put(mesh.colors[v + 1]); staging.put(mesh.colors[v + 2])
+                    j++
+                }
+                staging.position(0)
+                GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, i * 36, n * 36, staging)
+                i += n
+            }
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+            meshDrawCount = verts
+            meshIndexed = false
+            Diag.note("No uint index support: mesh drawn unindexed")
+        }
+        meshLoaded = true
+    }
+
+    private fun releaseMeshBuffers() {
+        if (meshVbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(meshVbo), 0)
+        if (meshIbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(meshIbo), 0)
+        meshVbo = 0
+        meshIbo = 0
+        meshIndexCount = 0
+        meshDrawCount = 0
+        meshLoaded = false
+    }
+
+    private fun drawMesh() {
+        if (meshVbo == 0) return
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glUseProgram(meshProgram)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(meshProgram, "u_MVP"), 1, false, mvp, 0)
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(meshProgram, "u_Light"), 0.4f, 0.85f, 0.35f)
+        GlUtil.setFog(
+            meshProgram, 0.043f, 0.055f, 0.075f,
+            points.radius() * 0.9f, points.radius() * 3.2f
+        )
+        val pos = GLES20.glGetAttribLocation(meshProgram, "a_Position")
+        val nrm = GLES20.glGetAttribLocation(meshProgram, "a_Normal")
+        val col = GLES20.glGetAttribLocation(meshProgram, "a_Color")
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, meshVbo)
+        GLES20.glVertexAttribPointer(pos, 3, GLES20.GL_FLOAT, false, 36, 0)
+        GLES20.glVertexAttribPointer(nrm, 3, GLES20.GL_FLOAT, false, 36, 12)
+        GLES20.glVertexAttribPointer(col, 3, GLES20.GL_FLOAT, false, 36, 24)
+        GLES20.glEnableVertexAttribArray(pos)
+        GLES20.glEnableVertexAttribArray(nrm)
+        GLES20.glEnableVertexAttribArray(col)
+        if (meshIndexed) {
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, meshIbo)
+            GLES20.glDrawElements(GLES20.GL_TRIANGLES, meshIndexCount, GLES20.GL_UNSIGNED_INT, 0)
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+        } else {
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, meshDrawCount)
+        }
+        GLES20.glDisableVertexAttribArray(pos)
+        GLES20.glDisableVertexAttribArray(nrm)
+        GLES20.glDisableVertexAttribArray(col)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
 
     private fun drawGrid() {

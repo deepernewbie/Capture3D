@@ -164,6 +164,7 @@ object Store {
     const val FORMAT_VERSION = 1
     private const val POINT_MAGIC = 0x50443343      // "C3DP" little endian
     private const val TRAJ_MAGIC = 0x54443343       // "C3DT" little endian
+    private const val MESH_MAGIC = 0x4D443343       // "C3DM" little endian
 
     fun root(ctx: Context): File {
         val f = File(ctx.filesDir, "projects")
@@ -377,6 +378,150 @@ object Store {
             Diag.note("Could not read point cloud: " + (e.message ?: ""))
             null
         }
+    }
+
+    // --- surface mesh ------------------------------------------------------
+
+    fun meshFile(projectDir: File): File = File(projectDir, "reconstruction/mesh.bin")
+
+    fun writeMesh(projectDir: File, mesh: Mesh) {
+        val target = meshFile(projectDir)
+        target.parentFile?.mkdirs()
+        val tmp = File(target.absolutePath + ".tmp")
+        val out = BufferedOutputStream(FileOutputStream(tmp), 1 shl 16)
+        out.use { stream ->
+            val header = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+            header.putInt(MESH_MAGIC)
+            header.putInt(FORMAT_VERSION)
+            header.putInt(mesh.vertexCount)
+            header.putInt(mesh.triangleCount)
+            header.putFloat(mesh.cellSize)
+            stream.write(header.array())
+
+            val chunk = 2048
+            val vb = ByteBuffer.allocate(chunk * 28).order(ByteOrder.LITTLE_ENDIAN)
+            var i = 0
+            while (i < mesh.vertexCount) {
+                vb.clear()
+                val end = minOf(mesh.vertexCount, i + chunk)
+                var j = i
+                while (j < end) {
+                    vb.putFloat(mesh.positions[j * 3])
+                    vb.putFloat(mesh.positions[j * 3 + 1])
+                    vb.putFloat(mesh.positions[j * 3 + 2])
+                    vb.putFloat(mesh.normals[j * 3])
+                    vb.putFloat(mesh.normals[j * 3 + 1])
+                    vb.putFloat(mesh.normals[j * 3 + 2])
+                    vb.put((mesh.colors[j * 3].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    vb.put((mesh.colors[j * 3 + 1].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    vb.put((mesh.colors[j * 3 + 2].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    vb.put(0)
+                    j++
+                }
+                stream.write(vb.array(), 0, (end - i) * 28)
+                i = end
+            }
+
+            val ib = ByteBuffer.allocate(chunk * 12).order(ByteOrder.LITTLE_ENDIAN)
+            i = 0
+            while (i < mesh.triangleCount) {
+                ib.clear()
+                val end = minOf(mesh.triangleCount, i + chunk)
+                var j = i
+                while (j < end) {
+                    ib.putInt(mesh.indices[j * 3])
+                    ib.putInt(mesh.indices[j * 3 + 1])
+                    ib.putInt(mesh.indices[j * 3 + 2])
+                    j++
+                }
+                stream.write(ib.array(), 0, (end - i) * 12)
+                i = end
+            }
+        }
+        val bak = File(target.absolutePath + ".bak")
+        if (target.exists()) {
+            bak.delete()
+            target.renameTo(bak)
+        }
+        if (!tmp.renameTo(target)) {
+            if (bak.exists()) bak.renameTo(target)
+            throw RuntimeException("Could not replace mesh.bin")
+        }
+        bak.delete()
+    }
+
+    fun readMesh(projectDir: File): Mesh? {
+        val f = meshFile(projectDir)
+        if (!f.exists()) return null
+        return try {
+            val input = BufferedInputStream(FileInputStream(f), 1 shl 16)
+            input.use { stream ->
+                val head = ByteArray(20)
+                if (stream.read(head) != 20) return null
+                val hb = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
+                if (hb.int != MESH_MAGIC) return null
+                hb.int
+                val vertexCount = hb.int
+                val triangleCount = hb.int
+                val cellSize = hb.float
+                if (vertexCount <= 0 || triangleCount <= 0) return null
+
+                val positions = FloatArray(vertexCount * 3)
+                val normals = FloatArray(vertexCount * 3)
+                val colors = FloatArray(vertexCount * 3)
+                val indices = IntArray(triangleCount * 3)
+
+                val chunk = 2048
+                val raw = ByteArray(chunk * 28)
+                var read = 0
+                while (read < vertexCount) {
+                    val want = minOf(chunk, vertexCount - read) * 28
+                    if (!readFully(stream, raw, want)) return null
+                    val bb = ByteBuffer.wrap(raw, 0, want).order(ByteOrder.LITTLE_ENDIAN)
+                    var k = 0
+                    while (k < want / 28) {
+                        val o = (read + k) * 3
+                        positions[o] = bb.float; positions[o + 1] = bb.float; positions[o + 2] = bb.float
+                        normals[o] = bb.float; normals[o + 1] = bb.float; normals[o + 2] = bb.float
+                        colors[o] = (bb.get().toInt() and 0xFF) / 255f
+                        colors[o + 1] = (bb.get().toInt() and 0xFF) / 255f
+                        colors[o + 2] = (bb.get().toInt() and 0xFF) / 255f
+                        bb.get()
+                        k++
+                    }
+                    read += want / 28
+                }
+
+                val rawIdx = ByteArray(chunk * 12)
+                read = 0
+                while (read < triangleCount) {
+                    val want = minOf(chunk, triangleCount - read) * 12
+                    if (!readFully(stream, rawIdx, want)) return null
+                    val bb = ByteBuffer.wrap(rawIdx, 0, want).order(ByteOrder.LITTLE_ENDIAN)
+                    var k = 0
+                    while (k < want / 12) {
+                        val o = (read + k) * 3
+                        indices[o] = bb.int; indices[o + 1] = bb.int; indices[o + 2] = bb.int
+                        k++
+                    }
+                    read += want / 12
+                }
+                Mesh(positions, normals, colors, indices, vertexCount, triangleCount, cellSize)
+            }
+        } catch (e: Exception) {
+            Diag.note("Could not read mesh: " + (e.message ?: ""))
+            null
+        }
+    }
+
+    private fun readFully(stream: java.io.InputStream, buf: ByteArray, want: Int): Boolean {
+        var got = 0
+        while (got < want) {
+            val n = stream.read(buf, got, want - got)
+            if (n <= 0) return false
+            got += n
+        }
+        return true
     }
 
     // --- trajectory --------------------------------------------------------

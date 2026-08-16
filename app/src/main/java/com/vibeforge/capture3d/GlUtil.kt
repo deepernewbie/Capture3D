@@ -140,6 +140,42 @@ object GlUtil {
         GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "u_FogRange"), range)
     }
 
+    const val MESH_VS = """
+        uniform mat4 u_MVP;
+        attribute vec4 a_Position;
+        attribute vec3 a_Normal;
+        attribute vec3 a_Color;
+        varying vec3 v_Color;
+        varying vec3 v_Normal;
+        varying float v_Depth;
+        void main() {
+            vec4 clip = u_MVP * a_Position;
+            gl_Position = clip;
+            v_Depth = max(clip.w, 0.05);
+            v_Normal = a_Normal;
+            v_Color = a_Color;
+        }
+    """
+
+    const val MESH_FS = """
+        precision mediump float;
+        varying vec3 v_Color;
+        varying vec3 v_Normal;
+        varying float v_Depth;
+        uniform vec3 u_Light;
+        uniform vec3 u_Fog;
+        uniform float u_FogStart;
+        uniform float u_FogRange;
+        void main() {
+            vec3 n = normalize(v_Normal);
+            // Captured surfaces are thin shells, so light both faces.
+            float lambert = abs(dot(n, normalize(u_Light)));
+            float shade = 0.30 + 0.70 * lambert;
+            float f = clamp((v_Depth - u_FogStart) / max(u_FogRange, 0.001), 0.0, 0.65);
+            gl_FragColor = vec4(mix(v_Color * shade, u_Fog, f), 1.0);
+        }
+    """
+
     const val LINE_VS = """
         uniform mat4 u_MVP;
         attribute vec4 a_Position;

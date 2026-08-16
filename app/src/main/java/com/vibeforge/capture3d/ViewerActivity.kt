@@ -32,6 +32,8 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
     private var points: PointData? = null
     private var trajectory: List<TrajectorySample> = emptyList()
     private val poses = ArrayList<SavedPose>()
+    private var mesh: Mesh? = null
+    private var pendingSave: File? = null
 
     private val camera = ViewerCamera()
     private val path = CameraPath()
@@ -74,6 +76,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             val p = Store.readPoints(projectDir)
             val t = Store.readTrajectory(projectDir)
             val ps = Store.loadPoses(projectDir)
+            val savedMesh = Store.readMesh(projectDir)
             ui.post {
                 root.removeView(loading)
                 if (m == null || p == null) {
@@ -85,6 +88,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                 trajectory = t
                 poses.clear()
                 poses.addAll(ps)
+                mesh = savedMesh
                 buildScene()
             }
         }, "viewer-load").start()
@@ -116,6 +120,10 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         root.addView(buildOverlay())
         refreshPoseMarkers()
         refreshPoseStrip()
+        mesh?.let {
+            r.setMesh(it)
+            r.displayMode = 1
+        }
         updateStats(0)
     }
 
@@ -551,28 +559,118 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
 
     private fun displayDialog() {
         val r = renderer ?: return
+        val hasMesh = mesh != null
         val items = arrayOf(
+            if (hasMesh) "Rebuild surface" else "Build surface",
+            if (hasMesh) "Show: " + modeName(r.displayMode) else "Show: points",
             "Remove stray points",
             if (r.showGrid) "Hide floor grid" else "Show floor grid",
             if (r.showTrajectory) "Hide capture path" else "Show capture path",
             "Bigger points",
             "Smaller points",
-            "Mesh — not in this build",
             "Gaussian splat — not in this build"
         )
         AlertDialog.Builder(this)
             .setTitle("Display")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> cleanupDialog()
-                    1 -> r.showGrid = !r.showGrid
-                    2 -> r.showTrajectory = !r.showTrajectory
-                    3 -> r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
-                    4 -> r.pointSizeScale = (r.pointSizeScale / 1.3f).coerceAtLeast(0.3f)
-                    5, 6 -> Ui.toast(this, "Mesh and Gaussian splat come in the next phase")
+                    0 -> buildSurfaceDialog()
+                    1 -> {
+                        if (!hasMesh) {
+                            Ui.toast(this, "Build a surface first")
+                        } else {
+                            r.displayMode = (r.displayMode + 1) % 3
+                            Ui.toast(this, "Showing " + modeName(r.displayMode))
+                        }
+                    }
+                    2 -> cleanupDialog()
+                    3 -> r.showGrid = !r.showGrid
+                    4 -> r.showTrajectory = !r.showTrajectory
+                    5 -> r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
+                    6 -> r.pointSizeScale = (r.pointSizeScale / 1.3f).coerceAtLeast(0.3f)
+                    7 -> Ui.toast(this, "Gaussian splatting comes in the next phase")
                 }
             }
             .show()
+    }
+
+    private fun modeName(mode: Int): String = when (mode) {
+        0 -> "points"
+        1 -> "surface"
+        else -> "surface and points"
+    }
+
+    private fun buildSurfaceDialog() {
+        val options = arrayOf(
+            "Coarse  ·  6 cm, smoothest",
+            "Medium  ·  4.5 cm, recommended",
+            "Fine  ·  3 cm, most detail"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Build surface")
+            .setItems(options) { _, which ->
+                val cell = when (which) {
+                    0 -> 0.06f
+                    1 -> 0.045f
+                    else -> 0.03f
+                }
+                val passes = if (which == 0) 2 else 1
+                buildSurface(cell, passes)
+            }
+            .show()
+    }
+
+    private fun buildSurface(cell: Float, passes: Int) {
+        val p = points ?: return
+        val progress = TextView(this)
+        progress.setTextColor(Ui.TEXT)
+        progress.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), 0)
+        progress.text = "Preparing…"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Building surface")
+            .setView(progress)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        Thread({
+            val started = System.currentTimeMillis()
+            var built: Mesh? = null
+            var error: String? = null
+            try {
+                built = Mesher.build(p, cell, passes, 0.35f) { line ->
+                    ui.post { progress.text = line }
+                }
+                if (built != null) Store.writeMesh(projectDir, built)
+            } catch (t: Throwable) {
+                error = t.javaClass.simpleName + " " + (t.message ?: "")
+                Diag.note("Surface build failed: " + error)
+            }
+            val result = built
+            val e = error
+            val seconds = (System.currentTimeMillis() - started) / 1000f
+            ui.post {
+                dialog.dismiss()
+                if (result == null) {
+                    AlertDialog.Builder(this)
+                        .setTitle("No surface built")
+                        .setMessage(
+                            e ?: "The cloud was too sparse at this setting. Try a coarser setting."
+                        )
+                        .setPositiveButton("Close", null)
+                        .show()
+                    return@post
+                }
+                mesh = result
+                renderer?.setMesh(result)
+                renderer?.displayMode = 1
+                Ui.toast(
+                    this,
+                    "Surface ready: " + fmt(result.triangleCount) + " triangles in " +
+                        String.format("%.1f", seconds) + " s"
+                )
+            }
+        }, "mesher").start()
     }
 
     private fun cleanupDialog() {
@@ -648,15 +746,29 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
     private fun exportDialog() {
         val p = points ?: return
         val m = meta ?: return
-        val items = arrayOf(
-            "Project package (.capture3d)",
-            "Point cloud (.ply)",
-            "Point cloud (.obj)",
-            "Scene (.glb)"
-        )
+        val theMesh = mesh
+        val items = if (theMesh != null) {
+            arrayOf(
+                "Surface mesh (.glb)",
+                "Surface mesh (.obj)",
+                "Surface mesh (.ply)",
+                "Point cloud (.ply)",
+                "Point cloud (.obj)",
+                "Point cloud (.glb)",
+                "Project package (.capture3d)"
+            )
+        } else {
+            arrayOf(
+                "Point cloud (.ply)",
+                "Point cloud (.obj)",
+                "Point cloud (.glb)",
+                "Project package (.capture3d)"
+            )
+        }
         AlertDialog.Builder(this)
             .setTitle("Export")
-            .setItems(items) { _, which ->
+            .setItems(items) { _, whichRaw ->
+                val which = if (theMesh != null) whichRaw else whichRaw + 3
                 Ui.toast(this, "Writing export…")
                 Thread({
                     var file: File? = null
@@ -664,10 +776,13 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                     try {
                         val objStride = if (p.count > 600_000) (p.count / 600_000) + 1 else 1
                         file = when (which) {
-                            0 -> Exporters.exportPackage(projectDir, cacheDir, m.name)
-                            1 -> Exporters.exportPly(p, cacheDir, m.name, 1)
-                            2 -> Exporters.exportObj(p, cacheDir, m.name, objStride)
-                            else -> Exporters.exportGlb(p, cacheDir, m.name, 1)
+                            0 -> Exporters.exportMesh(theMesh!!, cacheDir, m.name, "glb")
+                            1 -> Exporters.exportMesh(theMesh!!, cacheDir, m.name, "obj")
+                            2 -> Exporters.exportMesh(theMesh!!, cacheDir, m.name, "ply")
+                            3 -> Exporters.exportPly(p, cacheDir, m.name, 1)
+                            4 -> Exporters.exportObj(p, cacheDir, m.name, objStride)
+                            5 -> Exporters.exportGlb(p, cacheDir, m.name, 1)
+                            else -> Exporters.exportPackage(projectDir, cacheDir, m.name)
                         }
                     } catch (t: Throwable) {
                         error = t.message ?: t.javaClass.simpleName
@@ -683,12 +798,75 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                                 .setPositiveButton("Close", null)
                                 .show()
                         } else {
-                            share(f)
+                            deliver(f)
                         }
                     }
                 }, "export").start()
             }
             .show()
+    }
+
+    /** Exports are useless if they only ever reach the share sheet, so offer a real file too. */
+    private fun deliver(file: File) {
+        val sizeMb = file.length() / (1024f * 1024f)
+        AlertDialog.Builder(this)
+            .setTitle(file.name)
+            .setMessage(String.format("%.1f MB ready.", sizeMb))
+            .setPositiveButton("Save to device") { _, _ -> saveToDevice(file) }
+            .setNegativeButton("Share") { _, _ -> share(file) }
+            .setNeutralButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveToDevice(file: File) {
+        pendingSave = file
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = "application/octet-stream"
+        intent.putExtra(Intent.EXTRA_TITLE, file.name)
+        try {
+            startActivityForResult(intent, 300)
+        } catch (e: Exception) {
+            Ui.toast(this, "No file manager available")
+            pendingSave = null
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 300) return
+        val source = pendingSave
+        pendingSave = null
+        if (resultCode != RESULT_OK || source == null) return
+        val uri = data?.data ?: return
+        Thread({
+            var error: String? = null
+            try {
+                val out = contentResolver.openOutputStream(uri)
+                if (out == null) {
+                    error = "Could not open the destination"
+                } else {
+                    out.use { stream ->
+                        val input = java.io.BufferedInputStream(java.io.FileInputStream(source), 1 shl 16)
+                        input.use { src ->
+                            val buf = ByteArray(1 shl 16)
+                            while (true) {
+                                val n = src.read(buf)
+                                if (n <= 0) break
+                                stream.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+            }
+            val e = error
+            ui.post {
+                if (e != null) Ui.toast(this, "Save failed: " + e)
+                else Ui.toast(this, "Saved " + source.name)
+            }
+        }, "save-to-device").start()
     }
 
     private fun share(file: File) {
@@ -720,7 +898,8 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         statsText.text = "Points " + fmt(p.count) + " · drawn " + fmt(rendered) +
             "\nArea " + String.format("%.1f", m.areaM2) + " m² · extent " +
             String.format("%.1f", sizeX) + " × " + String.format("%.1f", sizeZ) + " m" +
-            "\nCapture " + time + " · " + m.keyframes + " keyframes · " + m.depthMode
+            "\nCapture " + time + " · " + m.keyframes + " keyframes · " + m.depthMode +
+            (mesh?.let { "\nSurface " + fmt(it.triangleCount) + " triangles" } ?: "")
     }
 
     private fun fmt(n: Int): String {
