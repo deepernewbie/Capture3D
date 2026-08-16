@@ -416,6 +416,13 @@ object Exporters {
         return target
     }
 
+    /** Standard 3D Gaussian splatting ply, readable by desktop splat viewers and trainers. */
+    fun exportSplats(cloud: GaussianCloud, cacheDir: File, name: String): File {
+        val target = File(exportDir(cacheDir), safeName(name) + "_splat.ply")
+        Gaussians.writePly(target, cloud)
+        return target
+    }
+
     fun exportPackage(projectDir: File, cacheDir: File, name: String): File {
         val target = File(exportDir(cacheDir), safeName(name) + ".capture3d")
         Store.zipProject(projectDir, target)

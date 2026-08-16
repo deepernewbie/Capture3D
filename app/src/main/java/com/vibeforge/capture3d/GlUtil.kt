@@ -176,6 +176,116 @@ object GlUtil {
         }
     """
 
+    const val SPLAT_VS = """
+        uniform mat4 u_View;
+        uniform mat4 u_Proj;
+        uniform vec2 u_Viewport;
+        uniform float u_Focal;
+        uniform float u_SizeScale;
+        attribute vec3 a_Center;
+        attribute vec3 a_Axis0;
+        attribute vec3 a_Axis1;
+        attribute vec3 a_Axis2;
+        attribute vec4 a_Color;
+        varying vec3 v_Color;
+        varying float v_Alpha;
+        varying vec3 v_Conic;
+        varying float v_Size;
+        void main() {
+            vec4 cam = u_View * vec4(a_Center, 1.0);
+            if (cam.z > -0.05) {
+                gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+                gl_PointSize = 0.0;
+                v_Color = vec3(0.0);
+                v_Alpha = 0.0;
+                v_Conic = vec3(1.0, 0.0, 1.0);
+                v_Size = 1.0;
+                return;
+            }
+            // Camera space with forward as +z, so the projection Jacobian is the usual one.
+            vec3 t = vec3(cam.x, cam.y, -cam.z);
+
+            vec3 a0 = (u_View * vec4(a_Axis0, 0.0)).xyz;
+            vec3 a1 = (u_View * vec4(a_Axis1, 0.0)).xyz;
+            vec3 a2 = (u_View * vec4(a_Axis2, 0.0)).xyz;
+            a0.z = -a0.z;
+            a1.z = -a1.z;
+            a2.z = -a2.z;
+
+            // Covariance in camera space is the sum of the outer products of the axes.
+            float sxx = a0.x * a0.x + a1.x * a1.x + a2.x * a2.x;
+            float sxy = a0.x * a0.y + a1.x * a1.y + a2.x * a2.y;
+            float sxz = a0.x * a0.z + a1.x * a1.z + a2.x * a2.z;
+            float syy = a0.y * a0.y + a1.y * a1.y + a2.y * a2.y;
+            float syz = a0.y * a0.z + a1.y * a1.z + a2.y * a2.z;
+            float szz = a0.z * a0.z + a1.z * a1.z + a2.z * a2.z;
+
+            float invZ = 1.0 / t.z;
+            float invZ2 = invZ * invZ;
+            vec3 j0 = vec3(u_Focal * invZ, 0.0, -u_Focal * t.x * invZ2);
+            vec3 j1 = vec3(0.0, u_Focal * invZ, -u_Focal * t.y * invZ2);
+
+            vec3 sj0 = vec3(
+                sxx * j0.x + sxy * j0.y + sxz * j0.z,
+                sxy * j0.x + syy * j0.y + syz * j0.z,
+                sxz * j0.x + syz * j0.y + szz * j0.z);
+            vec3 sj1 = vec3(
+                sxx * j1.x + sxy * j1.y + sxz * j1.z,
+                sxy * j1.x + syy * j1.y + syz * j1.z,
+                sxz * j1.x + syz * j1.y + szz * j1.z);
+
+            // Screen-space covariance, dilated slightly so tiny splats stay visible.
+            float ca = dot(j0, sj0) + 0.3;
+            float cb = dot(j0, sj1);
+            float cc = dot(j1, sj1) + 0.3;
+
+            float det = ca * cc - cb * cb;
+            if (det <= 0.0) {
+                gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+                gl_PointSize = 0.0;
+                v_Color = vec3(0.0);
+                v_Alpha = 0.0;
+                v_Conic = vec3(1.0, 0.0, 1.0);
+                v_Size = 1.0;
+                return;
+            }
+            v_Conic = vec3(cc, -cb, ca) / det;
+
+            float mid = 0.5 * (ca + cc);
+            float rad = sqrt(max(mid * mid - det, 0.0));
+            float major = max(mid + rad, 0.01);
+            float radiusPx = u_SizeScale * 3.0 * sqrt(major);
+            radiusPx = min(radiusPx, 512.0);
+
+            gl_Position = u_Proj * cam;
+            gl_PointSize = max(2.0 * radiusPx, 1.0);
+            v_Size = gl_PointSize;
+            v_Color = a_Color.rgb;
+            v_Alpha = a_Color.a;
+        }
+    """
+
+    const val SPLAT_FS = """
+        precision mediump float;
+        varying vec3 v_Color;
+        varying float v_Alpha;
+        varying vec3 v_Conic;
+        varying float v_Size;
+        void main() {
+            // Offset from the splat centre in pixels. gl_PointCoord runs top down,
+            // the covariance is in a y-up frame, hence the flip.
+            vec2 d = (gl_PointCoord - vec2(0.5, 0.5)) * v_Size;
+            d.y = -d.y;
+            float power = -0.5 * (v_Conic.x * d.x * d.x + v_Conic.z * d.y * d.y)
+                          - v_Conic.y * d.x * d.y;
+            if (power > 0.0) discard;
+            float alpha = v_Alpha * exp(power);
+            if (alpha < 0.004) discard;
+            // Premultiplied, for back to front blending.
+            gl_FragColor = vec4(v_Color * alpha, alpha);
+        }
+    """
+
     const val LINE_VS = """
         uniform mat4 u_MVP;
         attribute vec4 a_Position;

@@ -165,6 +165,7 @@ object Store {
     private const val POINT_MAGIC = 0x50443343      // "C3DP" little endian
     private const val TRAJ_MAGIC = 0x54443343       // "C3DT" little endian
     private const val MESH_MAGIC = 0x4D443343       // "C3DM" little endian
+    private const val SPLAT_MAGIC = 0x47443343      // "C3DG" little endian
 
     fun root(ctx: Context): File {
         val f = File(ctx.filesDir, "projects")
@@ -522,6 +523,103 @@ object Store {
             got += n
         }
         return true
+    }
+
+    // --- gaussian splats ---------------------------------------------------
+
+    fun splatFile(projectDir: File): File = File(projectDir, "reconstruction/splats.bin")
+
+    fun writeSplats(projectDir: File, cloud: GaussianCloud) {
+        val target = splatFile(projectDir)
+        target.parentFile?.mkdirs()
+        val tmp = File(target.absolutePath + ".tmp")
+        val out = BufferedOutputStream(FileOutputStream(tmp), 1 shl 16)
+        out.use { stream ->
+            val header = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            header.putInt(SPLAT_MAGIC)
+            header.putInt(FORMAT_VERSION)
+            header.putInt(cloud.count)
+            stream.write(header.array())
+            val chunk = 2048
+            val buf = ByteBuffer.allocate(chunk * 44).order(ByteOrder.LITTLE_ENDIAN)
+            var i = 0
+            while (i < cloud.count) {
+                buf.clear()
+                val end = minOf(cloud.count, i + chunk)
+                var j = i
+                while (j < end) {
+                    buf.putFloat(cloud.pos[j * 3]); buf.putFloat(cloud.pos[j * 3 + 1]); buf.putFloat(cloud.pos[j * 3 + 2])
+                    buf.putFloat(cloud.scale[j * 3]); buf.putFloat(cloud.scale[j * 3 + 1]); buf.putFloat(cloud.scale[j * 3 + 2])
+                    buf.putFloat(cloud.rot[j * 4]); buf.putFloat(cloud.rot[j * 4 + 1])
+                    buf.putFloat(cloud.rot[j * 4 + 2]); buf.putFloat(cloud.rot[j * 4 + 3])
+                    buf.put((cloud.color[j * 3].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    buf.put((cloud.color[j * 3 + 1].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    buf.put((cloud.color[j * 3 + 2].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    buf.put((cloud.opacity[j].coerceIn(0f, 1f) * 255f).toInt().toByte())
+                    j++
+                }
+                stream.write(buf.array(), 0, (end - i) * 44)
+                i = end
+            }
+        }
+        val bak = File(target.absolutePath + ".bak")
+        if (target.exists()) {
+            bak.delete()
+            target.renameTo(bak)
+        }
+        if (!tmp.renameTo(target)) {
+            if (bak.exists()) bak.renameTo(target)
+            throw RuntimeException("Could not replace splats.bin")
+        }
+        bak.delete()
+    }
+
+    fun readSplats(projectDir: File): GaussianCloud? {
+        val f = splatFile(projectDir)
+        if (!f.exists()) return null
+        return try {
+            val input = BufferedInputStream(FileInputStream(f), 1 shl 16)
+            input.use { stream ->
+                val head = ByteArray(12)
+                if (stream.read(head) != 12) return null
+                val hb = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
+                if (hb.int != SPLAT_MAGIC) return null
+                hb.int
+                val count = hb.int
+                if (count <= 0) return null
+                val pos = FloatArray(count * 3)
+                val scale = FloatArray(count * 3)
+                val rot = FloatArray(count * 4)
+                val color = FloatArray(count * 3)
+                val opacity = FloatArray(count)
+                val chunk = 2048
+                val raw = ByteArray(chunk * 44)
+                var read = 0
+                while (read < count) {
+                    val want = minOf(chunk, count - read) * 44
+                    if (!readFully(stream, raw, want)) return null
+                    val bb = ByteBuffer.wrap(raw, 0, want).order(ByteOrder.LITTLE_ENDIAN)
+                    var k = 0
+                    while (k < want / 44) {
+                        val g = read + k
+                        pos[g * 3] = bb.float; pos[g * 3 + 1] = bb.float; pos[g * 3 + 2] = bb.float
+                        scale[g * 3] = bb.float; scale[g * 3 + 1] = bb.float; scale[g * 3 + 2] = bb.float
+                        rot[g * 4] = bb.float; rot[g * 4 + 1] = bb.float
+                        rot[g * 4 + 2] = bb.float; rot[g * 4 + 3] = bb.float
+                        color[g * 3] = (bb.get().toInt() and 0xFF) / 255f
+                        color[g * 3 + 1] = (bb.get().toInt() and 0xFF) / 255f
+                        color[g * 3 + 2] = (bb.get().toInt() and 0xFF) / 255f
+                        opacity[g] = (bb.get().toInt() and 0xFF) / 255f
+                        k++
+                    }
+                    read += want / 44
+                }
+                GaussianCloud(count, pos, scale, rot, color, opacity)
+            }
+        } catch (e: Exception) {
+            Diag.note("Could not read splats: " + (e.message ?: ""))
+            null
+        }
     }
 
     // --- trajectory --------------------------------------------------------

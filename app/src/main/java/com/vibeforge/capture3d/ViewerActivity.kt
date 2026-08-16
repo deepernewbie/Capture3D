@@ -33,6 +33,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
     private var trajectory: List<TrajectorySample> = emptyList()
     private val poses = ArrayList<SavedPose>()
     private var mesh: Mesh? = null
+    private var splats: GaussianCloud? = null
     private var pendingSave: File? = null
 
     private val camera = ViewerCamera()
@@ -77,6 +78,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             val t = Store.readTrajectory(projectDir)
             val ps = Store.loadPoses(projectDir)
             val savedMesh = Store.readMesh(projectDir)
+            val savedSplats = Store.readSplats(projectDir)
             ui.post {
                 root.removeView(loading)
                 if (m == null || p == null) {
@@ -89,6 +91,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                 poses.clear()
                 poses.addAll(ps)
                 mesh = savedMesh
+                splats = savedSplats
                 buildScene()
             }
         }, "viewer-load").start()
@@ -123,6 +126,10 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         mesh?.let {
             r.setMesh(it)
             r.displayMode = 1
+        }
+        splats?.let {
+            r.setSplats(it)
+            r.displayMode = 3
         }
         updateStats(0)
     }
@@ -560,35 +567,35 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
     private fun displayDialog() {
         val r = renderer ?: return
         val hasMesh = mesh != null
+        val hasSplats = splats != null
         val items = arrayOf(
-            if (hasMesh) "Rebuild surface" else "Build surface",
-            if (hasMesh) "Show: " + modeName(r.displayMode) else "Show: points",
+            "View as… (" + modeName(r.displayMode) + ")",
+            if (hasMesh) "Rebuild surface mesh" else "Build surface mesh",
+            if (hasSplats) "Rebuild Gaussian splats" else "Build Gaussian splats",
             "Remove stray points",
             if (r.showGrid) "Hide floor grid" else "Show floor grid",
             if (r.showTrajectory) "Hide capture path" else "Show capture path",
             "Bigger points",
-            "Smaller points",
-            "Gaussian splat — not in this build"
+            "Smaller points"
         )
         AlertDialog.Builder(this)
             .setTitle("Display")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> buildSurfaceDialog()
-                    1 -> {
-                        if (!hasMesh) {
-                            Ui.toast(this, "Build a surface first")
-                        } else {
-                            r.displayMode = (r.displayMode + 1) % 3
-                            Ui.toast(this, "Showing " + modeName(r.displayMode))
-                        }
+                    0 -> viewAsDialog()
+                    1 -> buildSurfaceDialog()
+                    2 -> buildSplatsDialog()
+                    3 -> cleanupDialog()
+                    4 -> r.showGrid = !r.showGrid
+                    5 -> r.showTrajectory = !r.showTrajectory
+                    6 -> {
+                        r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
+                        r.splatSizeScale = (r.splatSizeScale * 1.15f).coerceAtMost(3f)
                     }
-                    2 -> cleanupDialog()
-                    3 -> r.showGrid = !r.showGrid
-                    4 -> r.showTrajectory = !r.showTrajectory
-                    5 -> r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
-                    6 -> r.pointSizeScale = (r.pointSizeScale / 1.3f).coerceAtLeast(0.3f)
-                    7 -> Ui.toast(this, "Gaussian splatting comes in the next phase")
+                    7 -> {
+                        r.pointSizeScale = (r.pointSizeScale / 1.3f).coerceAtLeast(0.3f)
+                        r.splatSizeScale = (r.splatSizeScale / 1.15f).coerceAtLeast(0.4f)
+                    }
                 }
             }
             .show()
@@ -597,7 +604,99 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
     private fun modeName(mode: Int): String = when (mode) {
         0 -> "points"
         1 -> "surface"
-        else -> "surface and points"
+        2 -> "surface and points"
+        else -> "splats"
+    }
+
+    private fun viewAsDialog() {
+        val r = renderer ?: return
+        val labels = ArrayList<String>()
+        val modes = ArrayList<Int>()
+        labels.add("Point cloud"); modes.add(0)
+        if (mesh != null) {
+            labels.add("Surface mesh"); modes.add(1)
+            labels.add("Surface and points"); modes.add(2)
+        }
+        if (splats != null) {
+            labels.add("Gaussian splats"); modes.add(3)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("View as")
+            .setItems(labels.toTypedArray()) { _, which ->
+                r.displayMode = modes[which]
+            }
+            .show()
+    }
+
+    private fun buildSplatsDialog() {
+        val options = arrayOf(
+            "Fast  ·  up to 120k splats",
+            "Balanced  ·  up to 250k splats",
+            "Dense  ·  up to 400k splats, needs memory"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Build Gaussian splats")
+            .setItems(options) { _, which ->
+                val budget = when (which) {
+                    0 -> 120_000
+                    1 -> 250_000
+                    else -> 400_000
+                }
+                buildSplats(budget)
+            }
+            .show()
+    }
+
+    private fun buildSplats(budget: Int) {
+        val p = points ?: return
+        val m = meta ?: return
+        val progress = TextView(this)
+        progress.setTextColor(Ui.TEXT)
+        progress.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), 0)
+        progress.text = "Preparing…"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Fitting Gaussians")
+            .setView(progress)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+
+        Thread({
+            val started = System.currentTimeMillis()
+            var built: GaussianCloud? = null
+            var error: String? = null
+            try {
+                val spacing = if (m.voxelSize > 0.001f) m.voxelSize else 0.025f
+                built = Gaussians.build(p, spacing, budget, 0.25f) { line ->
+                    ui.post { progress.text = line }
+                }
+                if (built != null) Store.writeSplats(projectDir, built)
+            } catch (t: Throwable) {
+                error = t.javaClass.simpleName + " " + (t.message ?: "")
+                Diag.note("Splat build failed: " + error)
+            }
+            val result = built
+            val e = error
+            val seconds = (System.currentTimeMillis() - started) / 1000f
+            ui.post {
+                dialog.dismiss()
+                if (result == null) {
+                    AlertDialog.Builder(this)
+                        .setTitle("No splats built")
+                        .setMessage(e ?: "The cloud was too sparse to fit Gaussians.")
+                        .setPositiveButton("Close", null)
+                        .show()
+                    return@post
+                }
+                splats = result
+                renderer?.setSplats(result)
+                renderer?.displayMode = 3
+                Ui.toast(
+                    this,
+                    fmt(result.count) + " splats in " + String.format("%.1f", seconds) + " s"
+                )
+            }
+        }, "splatter").start()
     }
 
     private fun buildSurfaceDialog() {
@@ -747,28 +846,26 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
         val p = points ?: return
         val m = meta ?: return
         val theMesh = mesh
-        val items = if (theMesh != null) {
-            arrayOf(
-                "Surface mesh (.glb)",
-                "Surface mesh (.obj)",
-                "Surface mesh (.ply)",
-                "Point cloud (.ply)",
-                "Point cloud (.obj)",
-                "Point cloud (.glb)",
-                "Project package (.capture3d)"
-            )
-        } else {
-            arrayOf(
-                "Point cloud (.ply)",
-                "Point cloud (.obj)",
-                "Point cloud (.glb)",
-                "Project package (.capture3d)"
-            )
+        val theSplats = splats
+        val labels = ArrayList<String>()
+        val codes = ArrayList<Int>()
+        if (theMesh != null) {
+            labels.add("Surface mesh (.glb)"); codes.add(0)
+            labels.add("Surface mesh (.obj)"); codes.add(1)
+            labels.add("Surface mesh (.ply)"); codes.add(2)
         }
+        if (theSplats != null) {
+            labels.add("Gaussian splats (.ply)"); codes.add(7)
+        }
+        labels.add("Point cloud (.ply)"); codes.add(3)
+        labels.add("Point cloud (.obj)"); codes.add(4)
+        labels.add("Point cloud (.glb)"); codes.add(5)
+        labels.add("Project package (.capture3d)"); codes.add(6)
+        val items = labels.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("Export")
             .setItems(items) { _, whichRaw ->
-                val which = if (theMesh != null) whichRaw else whichRaw + 3
+                val which = codes[whichRaw]
                 Ui.toast(this, "Writing export…")
                 Thread({
                     var file: File? = null
@@ -782,6 +879,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                             3 -> Exporters.exportPly(p, cacheDir, m.name, 1)
                             4 -> Exporters.exportObj(p, cacheDir, m.name, objStride)
                             5 -> Exporters.exportGlb(p, cacheDir, m.name, 1)
+                            7 -> Exporters.exportSplats(theSplats!!, cacheDir, m.name)
                             else -> Exporters.exportPackage(projectDir, cacheDir, m.name)
                         }
                     } catch (t: Throwable) {
@@ -899,7 +997,8 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             "\nArea " + String.format("%.1f", m.areaM2) + " m² · extent " +
             String.format("%.1f", sizeX) + " × " + String.format("%.1f", sizeZ) + " m" +
             "\nCapture " + time + " · " + m.keyframes + " keyframes · " + m.depthMode +
-            (mesh?.let { "\nSurface " + fmt(it.triangleCount) + " triangles" } ?: "")
+            (mesh?.let { "\nSurface " + fmt(it.triangleCount) + " triangles" } ?: "") +
+            (splats?.let { " · " + fmt(it.count) + " splats" } ?: "")
     }
 
     private fun fmt(n: Int): String {

@@ -28,7 +28,7 @@ class ViewerRenderer(
     }
 
     @Volatile var interacting = false
-    /** 0 points only, 1 surface only, 2 both. */
+    /** 0 points, 1 surface, 2 surface and points, 3 splats. */
     @Volatile var displayMode = 0
     @Volatile var showGrid = true
     @Volatile var showTrajectory = true
@@ -37,6 +37,30 @@ class ViewerRenderer(
     private var pointProgram = 0
     private var lineProgram = 0
     private var meshProgram = 0
+    private var splatProgram = 0
+
+    private var splatVbo = 0
+    private var splatIbo = 0
+    private var splatCount = 0
+    private var splatSorted = false
+    @Volatile private var pendingSplats: GaussianCloud? = null
+    @Volatile private var splatsLoaded = false
+    private var sorter: SplatSorter? = null
+    private val lastSortView = FloatArray(16)
+    private var lastSortMs = 0L
+
+    @Volatile var splatSizeScale = 1f
+
+    fun setSplats(cloud: GaussianCloud?) {
+        pendingSplats = cloud
+        if (cloud == null) {
+            splatsLoaded = false
+            sorter?.stop()
+            sorter = null
+        }
+    }
+
+    fun hasSplats(): Boolean = splatsLoaded
 
     private var meshVbo = 0
     private var meshIbo = 0
@@ -72,6 +96,7 @@ class ViewerRenderer(
     private var width = 1
     private var height = 1
     private var floorY = 0f
+    private var cameraFov = 55f
 
     @Volatile private var wantThumbnail = false
     private var readBuffer: ByteBuffer? = null
@@ -103,6 +128,7 @@ class ViewerRenderer(
             pointProgram = GlUtil.program(GlUtil.POINT_VS, GlUtil.POINT_FS)
             lineProgram = GlUtil.program(GlUtil.LINE_VS, GlUtil.LINE_FS)
             meshProgram = GlUtil.program(GlUtil.MESH_VS, GlUtil.MESH_FS)
+            splatProgram = GlUtil.program(GlUtil.SPLAT_VS, GlUtil.SPLAT_FS)
             val ext = GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: ""
             uintIndicesSupported = ext.contains("element_index_uint")
             uploadPoints()
@@ -234,6 +260,11 @@ class ViewerRenderer(
                 releasePointBuffers()
                 uploadPoints()
             }
+            val nextSplats = pendingSplats
+            if (nextSplats != null) {
+                pendingSplats = null
+                uploadSplats(nextSplats)
+            }
             val nextMesh = pendingMesh
             if (nextMesh != null) {
                 pendingMesh = null
@@ -246,14 +277,20 @@ class ViewerRenderer(
                 camera.view(view)
                 camera.fov
             }
+            cameraFov = fov
             Matrix.perspectiveM(proj, 0, fov, aspect, 0.03f, 300f)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
 
             drawGrid()
             drawTrajectory()
             var drawn = 0
-            if (displayMode != 1 || !meshLoaded) drawn = drawPoints()
-            if (displayMode != 0 && meshLoaded) drawMesh()
+            if (displayMode == 3 && splatsLoaded) {
+                drawSplats()
+                drawn = splatCount
+            } else {
+                if (displayMode != 1 || !meshLoaded) drawn = drawPoints()
+                if ((displayMode == 1 || displayMode == 2) && meshLoaded) drawMesh()
+            }
             drawPoseMarkers()
             reportInfo(drawn)
             grabThumbnail()
@@ -416,6 +453,149 @@ class ViewerRenderer(
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
 
+    private fun uploadSplats(cloud: GaussianCloud) {
+        releaseSplatBuffers()
+        val chunk = 4096
+        splatVbo = GlUtil.createBuffer()
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, splatVbo)
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, cloud.count * SPLAT_STRIDE, null, GLES20.GL_STATIC_DRAW)
+        val staging = GlUtil.directFloatBuffer(chunk * 16)
+        val axes = FloatArray(9)
+        var i = 0
+        while (i < cloud.count) {
+            val n = minOf(chunk, cloud.count - i)
+            staging.clear()
+            var j = 0
+            while (j < n) {
+                val g = i + j
+                staging.put(cloud.pos[g * 3]); staging.put(cloud.pos[g * 3 + 1]); staging.put(cloud.pos[g * 3 + 2])
+                cloud.axes(g, axes)
+                staging.put(axes, 0, 9)
+                staging.put(cloud.color[g * 3]); staging.put(cloud.color[g * 3 + 1]); staging.put(cloud.color[g * 3 + 2])
+                staging.put(cloud.opacity[g])
+                j++
+            }
+            staging.position(0)
+            GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, i * SPLAT_STRIDE, n * SPLAT_STRIDE, staging)
+            i += n
+        }
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+
+        splatCount = cloud.count
+        // Correct blending needs sorted draw order, which needs 32 bit indices.
+        splatSorted = uintIndicesSupported && cloud.count > 0
+        if (splatSorted) {
+            splatIbo = GlUtil.createBuffer()
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, splatIbo)
+            GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, cloud.count * 4, null, GLES20.GL_DYNAMIC_DRAW)
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+            val s = SplatSorter(cloud)
+            s.start()
+            sorter = s
+            lastSortMs = 0
+        } else {
+            Diag.note("No uint index support: splats drawn unsorted")
+        }
+        splatsLoaded = true
+    }
+
+    private fun releaseSplatBuffers() {
+        if (splatVbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(splatVbo), 0)
+        if (splatIbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(splatIbo), 0)
+        splatVbo = 0
+        splatIbo = 0
+        splatCount = 0
+        sorter?.stop()
+        sorter = null
+        splatsLoaded = false
+    }
+
+    private val indexStaging = java.nio.ByteBuffer.allocateDirect(4096 * 4)
+        .order(java.nio.ByteOrder.nativeOrder()).asIntBuffer()
+
+    private fun updateSplatOrder() {
+        val s = sorter ?: return
+        val fresh = s.take()
+        if (fresh != null) {
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, splatIbo)
+            var i = 0
+            while (i < fresh.size) {
+                val n = minOf(4096, fresh.size - i)
+                indexStaging.clear()
+                indexStaging.put(fresh, i, n)
+                indexStaging.position(0)
+                GLES20.glBufferSubData(GLES20.GL_ELEMENT_ARRAY_BUFFER, i * 4, n * 4, indexStaging)
+                i += n
+            }
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+        }
+        // Re-sorting only matters once the viewpoint has actually moved.
+        val now = System.currentTimeMillis()
+        if (now - lastSortMs < 120) return
+        var delta = 0f
+        for (k in 0 until 16) delta += Math.abs(view[k] - lastSortView[k])
+        if (delta < 0.008f && lastSortMs != 0L) return
+        System.arraycopy(view, 0, lastSortView, 0, 16)
+        lastSortMs = now
+        s.request(view)
+    }
+
+    private fun drawSplats() {
+        if (splatVbo == 0 || splatCount == 0) return
+        if (splatSorted) updateSplatOrder()
+
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDepthMask(false)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+
+        GLES20.glUseProgram(splatProgram)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(splatProgram, "u_View"), 1, false, view, 0)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(splatProgram, "u_Proj"), 1, false, proj, 0)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(splatProgram, "u_Viewport"), width.toFloat(), height.toFloat())
+        // Focal length in pixels, from the vertical field of view.
+        val fovRad = Math.toRadians((cameraFov / 2f).toDouble())
+        val focal = (height / 2f) / Math.tan(fovRad).toFloat()
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(splatProgram, "u_Focal"), focal)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(splatProgram, "u_SizeScale"), splatSizeScale)
+
+        val center = GLES20.glGetAttribLocation(splatProgram, "a_Center")
+        val axis0 = GLES20.glGetAttribLocation(splatProgram, "a_Axis0")
+        val axis1 = GLES20.glGetAttribLocation(splatProgram, "a_Axis1")
+        val axis2 = GLES20.glGetAttribLocation(splatProgram, "a_Axis2")
+        val col = GLES20.glGetAttribLocation(splatProgram, "a_Color")
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, splatVbo)
+        GLES20.glVertexAttribPointer(center, 3, GLES20.GL_FLOAT, false, SPLAT_STRIDE, 0)
+        GLES20.glVertexAttribPointer(axis0, 3, GLES20.GL_FLOAT, false, SPLAT_STRIDE, 12)
+        GLES20.glVertexAttribPointer(axis1, 3, GLES20.GL_FLOAT, false, SPLAT_STRIDE, 24)
+        GLES20.glVertexAttribPointer(axis2, 3, GLES20.GL_FLOAT, false, SPLAT_STRIDE, 36)
+        GLES20.glVertexAttribPointer(col, 4, GLES20.GL_FLOAT, false, SPLAT_STRIDE, 48)
+        GLES20.glEnableVertexAttribArray(center)
+        GLES20.glEnableVertexAttribArray(axis0)
+        GLES20.glEnableVertexAttribArray(axis1)
+        GLES20.glEnableVertexAttribArray(axis2)
+        GLES20.glEnableVertexAttribArray(col)
+
+        if (splatSorted) {
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, splatIbo)
+            GLES20.glDrawElements(GLES20.GL_POINTS, splatCount, GLES20.GL_UNSIGNED_INT, 0)
+            GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+        } else {
+            GLES20.glDrawArrays(GLES20.GL_POINTS, 0, splatCount)
+        }
+
+        GLES20.glDisableVertexAttribArray(center)
+        GLES20.glDisableVertexAttribArray(axis0)
+        GLES20.glDisableVertexAttribArray(axis1)
+        GLES20.glDisableVertexAttribArray(axis2)
+        GLES20.glDisableVertexAttribArray(col)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDepthMask(true)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    }
+
     private fun drawGrid() {
         if (!showGrid || gridVbo == 0) return
         val m = FloatArray(16)
@@ -517,5 +697,7 @@ class ViewerRenderer(
 
     companion object {
         const val LOD_TARGET = 250_000
+        /** center 3 + three axes 9 + colour and opacity 4, as floats. */
+        const val SPLAT_STRIDE = 16 * 4
     }
 }

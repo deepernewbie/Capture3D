@@ -23,11 +23,26 @@ OpenGL ES 2.0, one dependency beyond AndroidX: ARCore.
 - **Getting files off the phone** — every export offers Save to device (writes through the
   system file picker, so it lands in Downloads or wherever you choose) as well as Share.
 
+- **Gaussian splats** — Display > Build Gaussian splats fits one anisotropic Gaussian per
+  point from the covariance of its neighbourhood, so each becomes a disc lying on the
+  local surface. Rendered with a real EWA splat shader: the 3D covariance is projected to
+  a screen-space conic per frame, with depth sorted back to front alpha blending.
+  Exports to the standard 3DGS `.ply`.
+
+## What the splats are, and are not
+
+These are depth initialised and geometrically fitted. There is no photometric
+optimisation: that requires the original camera frames as training views with a
+differentiable rasteriser, and this build does not retain the frames. So the splats
+reproduce the captured geometry and colour faithfully and smoothly, but they will not
+recover view dependent effects or invent detail the depth sensor never saw.
+
+The exported `.ply` is the standard interchange format, so it can be loaded into desktop
+splat tools and trained further there.
+
 ## Not in this build
 
-Gaussian splatting is deliberately left for the next phase. The capture already stores
-what it needs: per-keyframe poses, the camera trajectory, depth-derived geometry and a
-stable local coordinate frame.
+On device photometric refinement of the splats, which needs keyframe image storage first.
 
 ## Build
 
