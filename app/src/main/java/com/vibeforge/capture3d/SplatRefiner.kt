@@ -57,6 +57,15 @@ object SplatRefiner {
 
         val gradColor = FloatArray(n * 3)
         val gradOpacity = FloatArray(n)
+        val gradScale = FloatArray(n)
+        // Splat size is optimised as a multiplier on the fitted scale, so the shape and
+        // orientation from the geometric fit are preserved while the photos decide how
+        // wide each splat should actually be. This is what removes residual blur.
+        val baseScale = cloud.scale.copyOf()
+        val scaleLog = FloatArray(n)
+        val scaleMul = FloatArray(n) { 1f }
+        val mScale = FloatArray(n)
+        val vScale = FloatArray(n)
         val mColor = FloatArray(n * 3)
         val vColor = FloatArray(n * 3)
         val mOpacity = FloatArray(n)
@@ -69,12 +78,15 @@ object SplatRefiner {
         for (iter in 1..iterations) {
             java.util.Arrays.fill(gradColor, 0f)
             java.util.Arrays.fill(gradOpacity, 0f)
+            java.util.Arrays.fill(gradScale, 0f)
             var lossSum = 0.0
             var lossPixels = 0L
 
             for (fi in frames.indices) {
                 val frame = frames[fi]
-                val stats = accumulate(cloud, frame, orders[fi], gradColor, gradOpacity)
+                val stats = accumulate(
+                    cloud, frame, orders[fi], gradColor, gradOpacity, gradScale, scaleMul
+                )
                 lossSum += stats[0].toDouble()
                 lossPixels += stats[1].toLong()
             }
@@ -87,7 +99,11 @@ object SplatRefiner {
             if (iter == 1) startLoss = loss
             lastLoss = loss
 
-            adamStep(cloud, opacityLogit, gradColor, gradOpacity, mColor, vColor, mOpacity, vOpacity, iter)
+            adamStep(
+                cloud, opacityLogit, gradColor, gradOpacity, mColor, vColor,
+                mOpacity, vOpacity, iter
+            )
+            scaleStep(cloud, baseScale, scaleLog, scaleMul, gradScale, mScale, vScale, iter)
             log("Pass " + iter + " of " + iterations + ", error " + String.format("%.5f", loss))
         }
 
@@ -122,7 +138,9 @@ object SplatRefiner {
         frame: KeyframeImage,
         order: IntArray,
         gradColor: FloatArray,
-        gradOpacity: FloatArray
+        gradOpacity: FloatArray,
+        gradScale: FloatArray,
+        scaleMul: FloatArray
     ): FloatArray {
         val w = frame.width
         val h = frame.height
@@ -170,7 +188,10 @@ object SplatRefiner {
 
         // Backward attribution walks the same order again, using the final colours
         // from the forward pass to recover what sits behind each splat.
-        gradientPass(cloud, frame, order, accumR, accumG, accumB, dR, dG, dB, gradColor, gradOpacity)
+        gradientPass(
+            cloud, frame, order, accumR, accumG, accumB, dR, dG, dB,
+            gradColor, gradOpacity, gradScale, scaleMul
+        )
 
         return floatArrayOf(loss, counted.toFloat())
     }
@@ -253,7 +274,9 @@ object SplatRefiner {
         dG: FloatArray,
         dB: FloatArray,
         gradColor: FloatArray,
-        gradOpacity: FloatArray
+        gradOpacity: FloatArray,
+        gradScale: FloatArray,
+        scaleMul: FloatArray
     ) {
         val w = frame.width
         val h = frame.height
@@ -282,6 +305,8 @@ object SplatRefiner {
             val b = cloud.color[i * 3 + 2]
             var gr = 0f; var gg = 0f; var gb = 0f
             var go = 0f
+            var gs = 0f
+            val scaleFactor = scaleMul[i]
 
             var py = minY
             while (py <= maxY) {
@@ -309,11 +334,21 @@ object SplatRefiner {
                                     val behindR = (finalR[idx] - runR[idx] - weight * r) / remain
                                     val behindG = (finalG[idx] - runG[idx] - weight * g) / remain
                                     val behindB = (finalB[idx] - runB[idx] - weight * b) / remain
-                                    go += falloff * t * (
+                                    val shared = t * (
                                         (r - behindR) * dR[idx] +
                                         (g - behindG) * dG[idx] +
                                         (b - behindB) * dB[idx]
                                         )
+                                    go += falloff * shared
+
+                                    // Sensitivity to an isotropic scale factor s.
+                                    // With cov2d = s^2 C + 0.3 I and q = conic * d,
+                                    // d(power)/ds = (-2 power - 0.3 |q|^2) / s, using
+                                    // q' cov2d q = d' conic d = -2 power.
+                                    val qx = ca * dx + cb * dy
+                                    val qy = cb * dx + cc * dy
+                                    val dPower = (-2f * power - 0.3f * (qx * qx + qy * qy)) / scaleFactor
+                                    gs += alpha * dPower * shared
                                 }
 
                                 runR[idx] += weight * r
@@ -331,6 +366,7 @@ object SplatRefiner {
             gradColor[i * 3 + 1] += gg
             gradColor[i * 3 + 2] += gb
             gradOpacity[i] += go
+            gradScale[i] += gs
         }
     }
 
@@ -444,6 +480,46 @@ object SplatRefiner {
             if (opacityLogit[i] > 6f) opacityLogit[i] = 6f
             if (opacityLogit[i] < -6f) opacityLogit[i] = -6f
             cloud.opacity[i] = 1f / (1f + exp(-opacityLogit[i]))
+            i++
+        }
+    }
+
+    /** Adam on the log of a per splat size multiplier, then rebuild the scales. */
+    private fun scaleStep(
+        cloud: GaussianCloud,
+        baseScale: FloatArray,
+        scaleLog: FloatArray,
+        scaleMul: FloatArray,
+        gradScale: FloatArray,
+        m: FloatArray,
+        v: FloatArray,
+        step: Int
+    ) {
+        val lr = 0.05f
+        val b1 = 0.9f
+        val b2 = 0.999f
+        val eps = 1e-8f
+        val bc1 = 1f - Math.pow(b1.toDouble(), step.toDouble()).toFloat()
+        val bc2 = 1f - Math.pow(b2.toDouble(), step.toDouble()).toFloat()
+        var i = 0
+        while (i < cloud.count) {
+            // Chain through s = exp(logS): dL/d(logS) = dL/ds * s.
+            val g = gradScale[i] * scaleMul[i]
+            m[i] = b1 * m[i] + (1f - b1) * g
+            v[i] = b2 * v[i] + (1f - b2) * g * g
+            val mh = m[i] / bc1
+            val vh = v[i] / bc2
+            var next = scaleLog[i] - lr * mh / (sqrt(vh) + eps)
+            // Keep splats within a quarter to twice their fitted size: beyond that the
+            // fit is being overruled by a handful of low resolution photos.
+            if (next > 0.7f) next = 0.7f
+            if (next < -1.4f) next = -1.4f
+            scaleLog[i] = next
+            val mul = exp(next)
+            scaleMul[i] = mul
+            cloud.scale[i * 3] = baseScale[i * 3] * mul
+            cloud.scale[i * 3 + 1] = baseScale[i * 3 + 1] * mul
+            cloud.scale[i * 3 + 2] = baseScale[i * 3 + 2] * mul
             i++
         }
     }

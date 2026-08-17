@@ -87,7 +87,7 @@ object Gaussians {
         points: PointData,
         spacing: Float,
         maxSplats: Int,
-        flatness: Float,
+        sharpness: Float,
         log: (String) -> Unit
     ): GaussianCloud? {
         if (points.count < 50) {
@@ -168,7 +168,12 @@ object Gaussians {
             // Sizing from the eigenvalues directly makes discs as wide as the whole
             // neighbourhood, which smears texture. Sizing from the mean neighbour
             // distance makes them just overlap, which is what reads as a crisp surface.
-            val base = (meanDist * 0.45f).coerceIn(spacing * 0.18f, spacing * 1.1f)
+            //
+            // meanDist averages over a search ball, so it runs well above the true
+            // point spacing; sharpness is the fraction of it a splat should span. At
+            // sharpness 0.26 a splat's two sigma width lands near the point spacing,
+            // which covers the surface with a little overlap and no smear.
+            val base = (meanDist * sharpness).coerceIn(spacing * 0.12f, spacing * 0.9f)
             val ratio = if (eigenValues[0] > 1e-12) {
                 sqrt(eigenValues[1] / eigenValues[0]).toFloat().coerceIn(0.45f, 1f)
             } else {
@@ -176,7 +181,10 @@ object Gaussians {
             }
             val s0 = base
             val s1 = base * ratio
-            val s2 = (base * flatness).coerceAtLeast(spacing * 0.04f)
+            // Thickness follows the measured flatness of the patch, capped so a splat
+            // is always a disc rather than a lozenge.
+            val measuredThin = sqrt(maxOf(eigenValues[2], 1e-12)).toFloat()
+            val s2 = minOf(measuredThin, base * 0.22f).coerceAtLeast(spacing * 0.03f)
 
             // Prefer the oriented multi-view normal when the cloud carries one: it is
             // averaged over every observation, so it beats a local fit of this patch.
@@ -202,9 +210,10 @@ object Gaussians {
             color[at3 + 2] = points.data[i * 6 + 5]
             rot[written * 4] = quat[0]; rot[written * 4 + 1] = quat[1]
             rot[written * 4 + 2] = quat[2]; rot[written * 4 + 3] = quat[3]
-            // Sorted blending stacks many discs, so near opaque splats keep the result
-            // crisp; only poorly supported ones are allowed to be faint.
-            opacity[written] = (0.55f + 0.06f * (found - 5)).coerceIn(0.45f, 0.98f)
+            // Deliberately not saturated. Splats overlap several deep, and near opaque
+            // discs let whichever few are in front hide everything behind them instead
+            // of blending, which reads as smeared paint rather than surface.
+            opacity[written] = (0.5f + 0.25f * ((found - 5) / 15f).coerceIn(0f, 1f))
             written++
 
             i += stride

@@ -18,7 +18,10 @@ enum class Quality(
 ) {
     FAST("Fast", 0.035f, 400_000, 3, 100, 220_000, 0.08f, 0.14f, 400),
     BALANCED("Balanced", 0.025f, 800_000, 2, 60, 350_000, 0.05f, 0.10f, 300),
-    HIGH("High quality", 0.018f, 1_400_000, 1, 40, 500_000, 0.035f, 0.07f, 250);
+    HIGH("High quality", 0.018f, 1_400_000, 1, 40, 500_000, 0.035f, 0.07f, 250),
+    // Finest voxels the phone can hold. Worth it for a single room or one object,
+    // where 1.4 cm detail survives; over a large space it just runs out of budget.
+    ULTRA("Ultra detail", 0.014f, 2_000_000, 1, 30, 500_000, 0.025f, 0.05f, 200);
 
     companion object {
         fun byName(s: String?): Quality = values().firstOrNull { it.name == s } ?: BALANCED
@@ -583,8 +586,10 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
     }
 
     companion object {
-        const val MAX_TRAINING_VIEWS = 40
-        const val TRAINING_VIEW_WIDTH = 112
+        // More and larger training views give the photometric refinement more to work
+        // with. 60 frames at 160 px is about 4 MB in memory during a capture.
+        const val MAX_TRAINING_VIEWS = 60
+        const val TRAINING_VIEW_WIDTH = 160
 
         /** 5x5 Gaussian weights, sigma about 1.2 pixels. */
         private val SPATIAL = floatArrayOf(

@@ -741,24 +741,43 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
 
     private fun buildSplatsDialog() {
         val options = arrayOf(
+            "Sharp  ·  crisp, may show gaps",
+            "Balanced  ·  recommended",
+            "Soft  ·  smooth, blurrier"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Splat sharpness")
+            .setItems(options) { _, which ->
+                val sharpness = when (which) {
+                    0 -> 0.18f
+                    1 -> 0.26f
+                    else -> 0.38f
+                }
+                splatBudgetDialog(sharpness)
+            }
+            .show()
+    }
+
+    private fun splatBudgetDialog(sharpness: Float) {
+        val options = arrayOf(
             "Fast  ·  up to 120k splats",
             "Balanced  ·  up to 250k splats",
             "Dense  ·  up to 400k splats, needs memory"
         )
         AlertDialog.Builder(this)
-            .setTitle("Build Gaussian splats")
+            .setTitle("How many splats")
             .setItems(options) { _, which ->
                 val budget = when (which) {
                     0 -> 120_000
                     1 -> 250_000
                     else -> 400_000
                 }
-                buildSplats(budget)
+                buildSplats(budget, sharpness)
             }
             .show()
     }
 
-    private fun buildSplats(budget: Int) {
+    private fun buildSplats(budget: Int, sharpness: Float) {
         val p = points ?: return
         val m = meta ?: return
         val progress = TextView(this)
@@ -778,7 +797,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             var error: String? = null
             try {
                 val spacing = if (m.voxelSize > 0.001f) m.voxelSize else 0.025f
-                built = Gaussians.build(p, spacing, budget, 0.25f) { line ->
+                built = Gaussians.build(p, spacing, budget, sharpness) { line ->
                     ui.post { progress.text = line }
                 }
                 if (built != null) Store.writeSplats(projectDir, built)

@@ -427,6 +427,7 @@ class MainActivity : Activity() {
         Quality.FAST -> "3.5 cm detail, lightest"
         Quality.BALANCED -> "2.5 cm detail, recommended"
         Quality.HIGH -> "1.8 cm detail, needs a strong phone"
+        Quality.ULTRA -> "1.4 cm detail, one room or object"
     }
 
     // --- import ------------------------------------------------------------
