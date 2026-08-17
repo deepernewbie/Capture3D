@@ -132,6 +132,9 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
 
     val map = VoxelMap(quality.voxelSize, quality.maxPoints)
 
+    /** Registers every frame against the map before it is fused, cancelling drift. */
+    val aligner = PoseAligner(map, quality.voxelSize)
+
     /** Held for a whole job or a whole snapshot, never per point. */
     private val mapLock = Object()
 
@@ -309,9 +312,16 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
         }
     }
 
+    /** Synchronous entry for tests; production goes through the worker queue. */
+    fun processForTest(job: DepthJob) = process(job)
+
     private fun process(job: DepthJob) {
         if (filtered.size < job.dw * job.dh) filtered = ShortArray(job.dw * job.dh)
         bilateral(job.depth, filtered, job.dw, job.dh)
+        // Fix the pose against the existing map before anything is fused with it.
+        // Uses the filtered depth so noise does not pull the alignment.
+        System.arraycopy(filtered, 0, job.depth, 0, job.dw * job.dh)
+        aligner.align(job, originX, originY, originZ)
         val d = filtered
         val c = job.conf
         val m = job.cam

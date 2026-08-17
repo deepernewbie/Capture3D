@@ -20,6 +20,26 @@ object M {
         return m
     }
 
+    fun identityInto(m: FloatArray) {
+        java.util.Arrays.fill(m, 0f)
+        m[0] = 1f; m[5] = 1f; m[10] = 1f; m[15] = 1f
+    }
+
+    /** out = a * b for column-major 4x4 matrices. Safe when out aliases a or b. */
+    fun mul(a: FloatArray, b: FloatArray, out: FloatArray) {
+        val t = mulScratch
+        for (c in 0 until 4) {
+            val b0 = b[c * 4]; val b1 = b[c * 4 + 1]; val b2 = b[c * 4 + 2]; val b3 = b[c * 4 + 3]
+            t[c * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3
+            t[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3
+            t[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3
+            t[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3
+        }
+        System.arraycopy(t, 0, out, 0, 16)
+    }
+
+    private val mulScratch = FloatArray(16)
+
     /** Rotation matrix (camera-to-world style) from a unit quaternion. */
     fun quatToMatrix(q: FloatArray, out: FloatArray) {
         val x = q[0]; val y = q[1]; val z = q[2]; val w = q[3]

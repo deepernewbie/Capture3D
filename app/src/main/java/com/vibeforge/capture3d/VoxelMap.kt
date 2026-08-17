@@ -149,6 +149,61 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
         return written
     }
 
+    /**
+     * Weighted centroid of the occupied voxel nearest to a position, searching a cube
+     * of [radiusVoxels] around it. Used by the pose aligner to register each incoming
+     * frame against the map before fusing it.
+     */
+    fun nearestCentroid(x: Float, y: Float, z: Float, radiusVoxels: Int, out: FloatArray): Boolean {
+        val bx = kotlin.math.floor(x * invVoxel).toInt()
+        val by = kotlin.math.floor(y * invVoxel).toInt()
+        val bz = kotlin.math.floor(z * invVoxel).toInt()
+        var bestD2 = Float.MAX_VALUE
+        var found = false
+        var dz = -radiusVoxels
+        while (dz <= radiusVoxels) {
+            var dy = -radiusVoxels
+            while (dy <= radiusVoxels) {
+                var dx = -radiusVoxels
+                while (dx <= radiusVoxels) {
+                    val ix = bx + dx + OFFSET
+                    val iy = by + dy + OFFSET
+                    val iz = bz + dz + OFFSET
+                    if (ix in 0 until RANGE && iy in 0 until RANGE && iz in 0 until RANGE) {
+                        val key = (ix.toLong() shl 42) or (iy.toLong() shl 21) or iz.toLong()
+                        val stored = key + 1
+                        var slot = slotFor(key)
+                        while (true) {
+                            val k = keys[slot]
+                            if (k == 0L) break
+                            if (k == stored) {
+                                val w = wt[slot]
+                                if (w > 0f) {
+                                    val cxv = sx[slot] / w
+                                    val cyv = sy[slot] / w
+                                    val czv = sz[slot] / w
+                                    val ex = cxv - x; val ey = cyv - y; val ez = czv - z
+                                    val d2 = ex * ex + ey * ey + ez * ez
+                                    if (d2 < bestD2) {
+                                        bestD2 = d2
+                                        out[0] = cxv; out[1] = cyv; out[2] = czv
+                                        found = true
+                                    }
+                                }
+                                break
+                            }
+                            slot = (slot + 1) and mask
+                        }
+                    }
+                    dx++
+                }
+                dy++
+            }
+            dz++
+        }
+        return found
+    }
+
     companion object {
         private const val OFFSET = 1 shl 20
         private const val RANGE = 1 shl 21

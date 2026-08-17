@@ -575,6 +575,7 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
             "Refine splats from photos",
             if (points?.normals == null) "Add surface normals" else "Surface normals ready",
             "Remove stray points",
+            "Tighten drifted surfaces",
             if (r.showGrid) "Hide floor grid" else "Show floor grid",
             if (r.showTrajectory) "Hide capture path" else "Show capture path",
             "Bigger points",
@@ -594,13 +595,14 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                         Ui.toast(this, "Normals are already estimated for this capture")
                     }
                     5 -> cleanupDialog()
-                    6 -> r.showGrid = !r.showGrid
-                    7 -> r.showTrajectory = !r.showTrajectory
-                    8 -> {
+                    6 -> tightenDialog()
+                    7 -> r.showGrid = !r.showGrid
+                    8 -> r.showTrajectory = !r.showTrajectory
+                    9 -> {
                         r.pointSizeScale = (r.pointSizeScale * 1.3f).coerceAtMost(4f)
                         r.splatSizeScale = (r.splatSizeScale * 1.15f).coerceAtMost(3f)
                     }
-                    9 -> {
+                    10 -> {
                         r.pointSizeScale = (r.pointSizeScale / 1.3f).coerceAtLeast(0.3f)
                         r.splatSizeScale = (r.splatSizeScale / 1.15f).coerceAtLeast(0.4f)
                     }
@@ -951,6 +953,68 @@ class ViewerActivity : Activity(), ViewerRenderer.Callbacks {
                 else Ui.toast(this, "Normals added — rebuild the surface for a sharper result")
             }
         }, "normals").start()
+    }
+
+    private fun tightenDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Tighten drifted surfaces")
+            .setMessage(
+                "Tracking drift can write the same wall twice, a few centimetres apart, " +
+                    "which looks scattered and doubled. This pulls each surface back into " +
+                    "one thin sheet. Takes up to a minute on a large capture."
+            )
+            .setPositiveButton("Standard") { _, _ -> runTighten(0.07f, 2, 0.75f) }
+            .setNeutralButton("Strong") { _, _ -> runTighten(0.08f, 3, 0.8f) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runTighten(radius: Float, iterations: Int, strength: Float) {
+        val current = points ?: return
+        val progress = TextView(this)
+        progress.setTextColor(Ui.TEXT)
+        progress.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), 0)
+        progress.text = "Fitting local surfaces…"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Tightening")
+            .setView(progress)
+            .setCancelable(false)
+            .create()
+        dialog.show()
+        Thread({
+            val t0 = System.currentTimeMillis()
+            var result: PointData? = null
+            var error: String? = null
+            try {
+                result = Cleanup.tighten(current, radius, iterations, strength)
+            } catch (t: Throwable) {
+                error = t.message ?: t.javaClass.simpleName
+                Diag.note("Tighten failed: " + error)
+            }
+            val res = result
+            val e = error
+            val seconds = (System.currentTimeMillis() - t0) / 1000f
+            ui.post {
+                dialog.dismiss()
+                if (res == null) {
+                    Ui.toast(this, "Tightening failed: " + (e ?: ""))
+                    return@post
+                }
+                points = res
+                renderer?.replacePoints(res)
+                updateStats(res.count)
+                AlertDialog.Builder(this)
+                    .setTitle("Surfaces tightened")
+                    .setMessage(
+                        "Done in " + String.format("%.0f", seconds) + " s. Rebuild the " +
+                            "surface mesh and splats to see the full benefit. Save this " +
+                            "to the project, or keep it in the viewer only?"
+                    )
+                    .setPositiveButton("Save") { _, _ -> saveCleaned(res) }
+                    .setNegativeButton("View only", null)
+                    .show()
+            }
+        }, "tighten").start()
     }
 
     private fun cleanupDialog() {
