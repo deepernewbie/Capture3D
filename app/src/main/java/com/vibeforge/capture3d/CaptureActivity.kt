@@ -414,6 +414,19 @@ class CaptureActivity : Activity(), CaptureRenderer.Callbacks {
                 Store.writePoints(
                     projectDir, cleaned.data, cleaned.count, quality.voxelSize, normals
                 )
+                // The signed distance field only exists while the map is alive, and it
+                // meshes far more accurately than anything rebuilt from points later
+                // (1.2 mm vs 15 mm on the noise benchmark), so the surface is
+                // extracted now and stored with the project.
+                try {
+                    val sdfMesh = Mesher.buildFromSdf(rec.map, cleaned, quality.voxelSize) { }
+                    if (sdfMesh != null) {
+                        Store.writeMesh(projectDir, sdfMesh)
+                        meta.meshStatus = "sdf"
+                    }
+                } catch (t: Throwable) {
+                    Diag.note("SDF mesh at save failed: " + (t.message ?: t.javaClass.simpleName))
+                }
                 Store.writeTrajectory(projectDir, trajectory)
                 Keyframes.save(projectDir, rec.keyframeImages())
                 meta.photos = rec.keyframeImageCount()

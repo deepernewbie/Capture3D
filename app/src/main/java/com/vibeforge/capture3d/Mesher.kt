@@ -355,6 +355,74 @@ object Mesher {
         return plus - minus
     }
 
+    /**
+     * Meshes the signed distance field at its zero crossing. Unlike the occupancy
+     * route below, the SDF localises the surface inside each voxel from the averaged
+     * depth measurements themselves, so the mesh sits on the wall rather than on a
+     * blurred shell around it. Cells with any unobserved corner are skipped, which
+     * leaves honest holes where nothing was seen instead of inventing closure.
+     */
+    fun buildFromSdf(
+        map: VoxelMap,
+        points: PointData,
+        requestedCell: Float,
+        log: (String) -> Unit
+    ): Mesh? {
+        // The grid must BE the voxel lattice: cells the same size and the origin
+        // snapped so every sample point is a voxel centre. Any offset between the two
+        // lattices reintroduces the half voxel error the centre referencing removed.
+        var cell = map.voxelSize
+        while (cell < requestedCell * 0.99f) cell *= 2f
+        val margin = 2
+        var nx: Int; var ny: Int; var nz: Int
+        var originX: Float; var originY: Float; var originZ: Float
+        while (true) {
+            originX = (Math.floor(((points.lowX - margin * cell) / map.voxelSize).toDouble()) * map.voxelSize).toFloat()
+            originY = (Math.floor(((points.lowY - margin * cell) / map.voxelSize).toDouble()) * map.voxelSize).toFloat()
+            originZ = (Math.floor(((points.lowZ - margin * cell) / map.voxelSize).toDouble()) * map.voxelSize).toFloat()
+            nx = ((points.highX - points.lowX) / cell).toInt() + margin * 2
+            ny = ((points.highY - points.lowY) / cell).toInt() + margin * 2
+            nz = ((points.highZ - points.lowZ) / cell).toInt() + margin * 2
+            if (nx < 4) nx = 4
+            if (ny < 4) ny = 4
+            if (nz < 4) nz = 4
+            if (nx.toLong() * ny * nz <= MAX_CELLS) break
+            cell *= 1.25f
+        }
+        val total = nx * ny * nz
+        log("SDF grid " + nx + "x" + ny + "x" + nz + " at " + String.format("%.0f", cell * 100) + " mm")
+
+        // Sample the sparse map onto the dense grid. Unknown stays NaN and the
+        // polygoniser refuses any cube that touches one.
+        val field = FloatArray(total)
+        var known = 0
+        var idx = 0
+        for (z in 0 until nz) {
+            val wz = originZ + (z + 0.5f) * cell
+            for (y in 0 until ny) {
+                val wy = originY + (y + 0.5f) * cell
+                var x = 0
+                val rowBase = (z * ny + y) * nx
+                while (x < nx) {
+                    val v = map.sdfAt(originX + (x + 0.5f) * cell, wy, wz)
+                    field[rowBase + x] = v
+                    if (!v.isNaN()) known++
+                    x++
+                }
+                idx += nx
+            }
+        }
+        log("Observed cells: " + known)
+        if (known < 100) {
+            log("Too little signed distance data; falling back to occupancy")
+            return null
+        }
+        val colors = ColorGrid(points, cell, originX, originY, originZ)
+        val out = polygonise(field, nx, ny, nz, cell, originX, originY, originZ, 0f, colors, nanIsUnknown = true)
+        if (out == null) log("No zero crossing found")
+        return out
+    }
+
     fun build(
         points: PointData,
         requestedCell: Float,
@@ -475,7 +543,8 @@ object Mesher {
 
     private fun polygonise(
         field: FloatArray, nx: Int, ny: Int, nz: Int, cell: Float,
-        originX: Float, originY: Float, originZ: Float, iso: Float, colors: ColorGrid
+        originX: Float, originY: Float, originZ: Float, iso: Float, colors: ColorGrid,
+        nanIsUnknown: Boolean = false
     ): Mesh? {
         val verts = GrowableFloats(1 shl 16)
         val norms = GrowableFloats(1 shl 16)
@@ -494,6 +563,7 @@ object Mesher {
                 for (x in 0 until nx - 1) {
                     var allIn = true
                     var allOut = true
+                    var unknown = false
                     for (c in 0 until 8) {
                         val gx = x + CX[c]
                         val gy = y + CY[c]
@@ -501,10 +571,14 @@ object Mesher {
                         val at = (gz * ny + gy) * nx + gx
                         cornerIndex[c] = at
                         val v = field[at]
+                        if (nanIsUnknown && v.isNaN()) {
+                            unknown = true
+                            break
+                        }
                         cornerValue[c] = v
                         if (v >= iso) allOut = false else allIn = false
                     }
-                    if (allIn || allOut) continue
+                    if (unknown || allIn || allOut) continue
 
                     for (t in TETS) {
                         var inCount = 0
@@ -595,9 +669,11 @@ object Mesher {
         val ey = if (fromA) by else ay
         val ez = if (fromA) bz else az
 
-        val px = originX + (sx + (ex - sx) * t) * cell
-        val py = originY + (sy + (ey - sy) * t) * cell
-        val pz = originZ + (sz + (ez - sz) * t) * cell
+        // Field values live at CELL CENTRES, so the vertex position carries the same
+        // half cell offset; without it every mesh is translated by half a cell.
+        val px = originX + (sx + (ex - sx) * t + 0.5f) * cell
+        val py = originY + (sy + (ey - sy) * t + 0.5f) * cell
+        val pz = originZ + (sz + (ez - sz) * t + 0.5f) * cell
 
         val n = FloatArray(3)
         gradient(field, nx, ny, nz, sx, sy, sz, n)

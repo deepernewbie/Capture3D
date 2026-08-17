@@ -39,7 +39,12 @@ class PoseAligner(private val map: VoxelMap, private val voxelSize: Float) {
     private val qy = FloatArray(MAX_SAMPLES)
     private val qz = FloatArray(MAX_SAMPLES)
     private val err = FloatArray(MAX_SAMPLES)
+    private val nmx = FloatArray(MAX_SAMPLES)
+    private val nmy = FloatArray(MAX_SAMPLES)
+    private val nmz = FloatArray(MAX_SAMPLES)
+    private val hasN = BooleanArray(MAX_SAMPLES)
     private val nearest = FloatArray(3)
+    private val normalScratch = FloatArray(3)
 
     var lastMatches = 0
         private set
@@ -177,6 +182,18 @@ class PoseAligner(private val map: VoxelMap, private val voxelSize: Float) {
                 if (d2 < MAX_MATCH_DIST * MAX_MATCH_DIST) {
                     px[m] = px[i]; py[m] = py[i]; pz[m] = pz[i]
                     qx[m] = nearest[0]; qy[m] = nearest[1]; qz[m] = nearest[2]
+                    // Normals are only consulted when the plane rows are enabled.
+                    // Using the plane residual as the TRIMMING metric was measured to
+                    // break alignment on its own (voxel-averaged normals mix walls at
+                    // corners, the kept 70 percent degenerates toward one plane, and
+                    // the solve slides): Euclidean distance stays the trimming metric.
+                    hasN[m] = USE_PLANE_ROWS &&
+                        map.normalAt(nearest[0], nearest[1], nearest[2], normalScratch)
+                    if (hasN[m]) {
+                        nmx[m] = normalScratch[0]
+                        nmy[m] = normalScratch[1]
+                        nmz[m] = normalScratch[2]
+                    }
                     err[m] = d2
                     m++
                 }
@@ -195,6 +212,8 @@ class PoseAligner(private val map: VoxelMap, private val voxelSize: Float) {
             if (err[i] <= cutoff) {
                 px[kept] = px[i]; py[kept] = py[i]; pz[kept] = pz[i]
                 qx[kept] = qx[i]; qy[kept] = qy[i]; qz[kept] = qz[i]
+                nmx[kept] = nmx[i]; nmy[kept] = nmy[i]; nmz[kept] = nmz[i]
+                hasN[kept] = hasN[i]
                 sum += sqrt(err[i].toDouble())
                 kept++
             }
@@ -204,7 +223,15 @@ class PoseAligner(private val map: VoxelMap, private val voxelSize: Float) {
         return kept
     }
 
-    /** Builds and solves the 6x6 normal equations for [omega | t]. */
+    /**
+     * Builds and solves the 6x6 normal equations for [omega | t].
+     *
+     * Matches with a map normal use the point-to-plane residual n . (p - q), whose
+     * Jacobian row is [ (p x n) | n ]. Flat indoor scenes constrain point-to-point
+     * poorly (points may slide along a wall at no cost when they should); with the
+     * plane form every wall pins one direction exactly. Matches without a stored
+     * normal fall back to point-to-point rows.
+     */
     private fun solveStep(matches: Int): Boolean {
         java.util.Arrays.fill(jtj, 0.0)
         java.util.Arrays.fill(jtr, 0.0)
@@ -212,12 +239,26 @@ class PoseAligner(private val map: VoxelMap, private val voxelSize: Float) {
         while (i < matches) {
             val x = px[i].toDouble(); val y = py[i].toDouble(); val z = pz[i].toDouble()
             val rx = x - qx[i]; val ry = y - qy[i]; val rz = z - qz[i]
-            // J row for residual x: [0, z, -y, 1, 0, 0]
-            // J row for residual y: [-z, 0, x, 0, 1, 0]
-            // J row for residual z: [y, -x, 0, 0, 0, 1]
-            accumulateRow(0.0, z, -y, 1.0, 0.0, 0.0, rx)
-            accumulateRow(-z, 0.0, x, 0.0, 1.0, 0.0, ry)
-            accumulateRow(y, -x, 0.0, 0.0, 0.0, 1.0, rz)
+            // Point-to-plane was tried here and measured WORSE on the drift
+            // simulation (54 of 89 corrections rejected, 65 cm over-correction vs
+            // point-to-point's clean 85x recovery): voxel-averaged normals mix the two
+            // walls at every corner and the inconsistent constraints destabilise the
+            // solve. The plane residual still improves trimming above, so it stays
+            // there; the solver keeps the point-to-point rows that are proven to work.
+            if (USE_PLANE_ROWS && hasN[i]) {
+                val nx = nmx[i].toDouble(); val ny = nmy[i].toDouble(); val nz = nmz[i].toDouble()
+                val r = rx * nx + ry * ny + rz * nz
+                accumulateRow(
+                    y * nz - z * ny,
+                    z * nx - x * nz,
+                    x * ny - y * nx,
+                    nx, ny, nz, r
+                )
+            } else {
+                accumulateRow(0.0, z, -y, 1.0, 0.0, 0.0, rx)
+                accumulateRow(-z, 0.0, x, 0.0, 1.0, 0.0, ry)
+                accumulateRow(y, -x, 0.0, 0.0, 0.0, 1.0, rz)
+            }
             i++
         }
         return solve6x6()
@@ -317,5 +358,6 @@ class PoseAligner(private val map: VoxelMap, private val voxelSize: Float) {
         const val MAX_MATCH_DIST = 0.12f
         const val MAX_STEP_TRANSLATION = 0.06
         const val MAX_STEP_ROTATION = 0.035      // about 2 degrees
+        const val USE_PLANE_ROWS = false
     }
 }

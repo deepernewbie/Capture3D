@@ -23,6 +23,17 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
     private var cb = FloatArray(capacity)
     private var wt = FloatArray(capacity)
 
+    // Truncated signed distance per voxel (weighted running average), and the summed
+    // surface normal. sdf > 0 is observed free space in front of the surface, < 0 is
+    // behind it; the surface itself is the zero crossing.
+    private var sdf = FloatArray(capacity)
+    private var sdfW = FloatArray(capacity)
+    private var nx = FloatArray(capacity)
+    private var ny = FloatArray(capacity)
+    private var nz = FloatArray(capacity)
+
+    val truncation = voxelSize * 3f
+
     var size = 0
         private set
 
@@ -47,29 +58,19 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
         return h.toInt() and mask
     }
 
-    /**
-     * Merges one observation. Returns true when this created a new voxel,
-     * which the caller uses as a "how much of this frame was new" signal.
-     */
-    fun add(x: Float, y: Float, z: Float, r: Float, g: Float, b: Float, w: Float): Boolean {
-        val key = keyFor(x, y, z)
-        if (key == Long.MIN_VALUE) return false
+    /** Finds the slot for a key, creating the voxel if there is budget. -1 when full. */
+    private fun slotForInsert(key: Long): Int {
         val stored = key + 1
         var i = slotFor(key)
         while (true) {
             val k = keys[i]
             if (k == 0L) break
-            if (k == stored) {
-                sx[i] += x * w; sy[i] += y * w; sz[i] += z * w
-                cr[i] += r * w; cg[i] += g * w; cb[i] += b * w
-                wt[i] += w
-                return false
-            }
+            if (k == stored) return i
             i = (i + 1) and mask
         }
         if (size >= maxEntries) {
             full = true
-            return false
+            return -1
         }
         if ((size + 1) * 10 > capacity * 6) {
             grow()
@@ -77,12 +78,116 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
             while (keys[i] != 0L) i = (i + 1) and mask
         }
         keys[i] = stored
-        sx[i] = x * w; sy[i] = y * w; sz[i] = z * w
-        cr[i] = r * w; cg[i] = g * w; cb[i] = b * w
-        wt[i] = w
         size++
-        columns.add(columnKey(x, z))
-        return true
+        return i
+    }
+
+    /**
+     * Fuses one depth observation as a signed-distance sample along its camera ray,
+     * walking the truncation band around the measured surface. This is what gives
+     * sub voxel surface localisation and lets observed free space erase ghosts.
+     * [w] should already include confidence and 1/z^2; a grazing-angle factor from
+     * the pixel normal (pnx, pny, pnz in world space) is applied to
+     * the normal accumulation only.
+     */
+    fun fuseRay(
+        camX: Float, camY: Float, camZ: Float,
+        wx: Float, wy: Float, wz: Float,
+        r: Float, g: Float, b: Float, w: Float,
+        pnx: Float, pny: Float, pnz: Float
+    ) {
+        var dx = wx - camX; var dy = wy - camY; var dz = wz - camZ
+        val depth = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+        if (depth < 1e-4f) return
+        dx /= depth; dy /= depth; dz /= depth
+        val step = voxelSize * 0.75f
+        var t = depth - truncation
+        val tEnd = depth + truncation
+        while (t <= tEnd) {
+            val px = camX + dx * t
+            val py = camY + dy * t
+            val pz = camZ + dz * t
+            val ix = floor(px * invVoxel).toInt()
+            val iy = floor(py * invVoxel).toInt()
+            val iz = floor(pz * invVoxel).toInt()
+            val kx = ix + OFFSET; val ky = iy + OFFSET; val kz = iz + OFFSET
+            if (kx in 0 until RANGE && ky in 0 until RANGE && kz in 0 until RANGE) {
+                val key = (kx.toLong() shl 42) or (ky.toLong() shl 21) or kz.toLong()
+                val i = slotForInsert(key)
+                if (i >= 0) {
+                    // Reference the signed distance to the VOXEL CENTRE, not to the ray
+                    // sample that happened to fall inside the voxel. Every observation
+                    // then measures the same physical quantity, the average is unbiased,
+                    // and the zero crossing interpolates to the true surface. Without
+                    // this the field carries half a voxel of quantisation noise, which
+                    // is exactly the accuracy TSDF exists to beat.
+                    val vcx = (ix + 0.5f) * voxelSize
+                    val vcy = (iy + 0.5f) * voxelSize
+                    val vcz = (iz + 0.5f) * voxelSize
+                    val tCenter = (vcx - camX) * dx + (vcy - camY) * dy + (vcz - camZ) * dz
+                    val sd = (depth - tCenter).coerceIn(-truncation, truncation)
+                    val newW = sdfW[i] + w
+                    sdf[i] = (sdf[i] * sdfW[i] + sd * w) / newW
+                    sdfW[i] = if (newW > 64f) 64f else newW
+                    if (kotlin.math.abs(sd) < voxelSize) {
+                        nx[i] += pnx * w; ny[i] += pny * w; nz[i] += pnz * w
+                    }
+                }
+            }
+            t += step
+        }
+    }
+
+    /** Signed distance and weight at a position; NaN when the voxel is unobserved. */
+    fun sdfAt(x: Float, y: Float, z: Float): Float {
+        val key = keyFor(x, y, z)
+        if (key == Long.MIN_VALUE) return Float.NaN
+        val stored = key + 1
+        var i = slotFor(key)
+        while (true) {
+            val k = keys[i]
+            if (k == 0L) return Float.NaN
+            if (k == stored) {
+                return if (sdfW[i] > MIN_SDF_WEIGHT) sdf[i] else Float.NaN
+            }
+            i = (i + 1) and mask
+        }
+    }
+
+    /** Averaged normal near a position, for point-to-plane alignment. */
+    fun normalAt(x: Float, y: Float, z: Float, out: FloatArray): Boolean {
+        val key = keyFor(x, y, z)
+        if (key == Long.MIN_VALUE) return false
+        val stored = key + 1
+        var i = slotFor(key)
+        while (true) {
+            val k = keys[i]
+            if (k == 0L) return false
+            if (k == stored) {
+                val len = kotlin.math.sqrt(nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i])
+                if (len < 1e-6f) return false
+                out[0] = nx[i] / len; out[1] = ny[i] / len; out[2] = nz[i] / len
+                return true
+            }
+            i = (i + 1) and mask
+        }
+    }
+
+    /**
+     * Merges one observation. Returns true when this created a new voxel,
+     * which the caller uses as a "how much of this frame was new" signal.
+     */
+    fun add(x: Float, y: Float, z: Float, r: Float, g: Float, b: Float, w: Float): Boolean {
+        val key = keyFor(x, y, z)
+        if (key == Long.MIN_VALUE) return false
+        val i = slotForInsert(key)
+        if (i < 0) return false
+        val wasNew = wt[i] == 0f
+        sx[i] += x * w; sy[i] += y * w; sz[i] += z * w
+        cr[i] += r * w; cg[i] += g * w; cb[i] += b * w
+        wt[i] += w
+        if (wasNew) columns.add(columnKey(x, z))
+        return wasNew
     }
 
     private fun columnKey(x: Float, z: Float): Long {
@@ -98,6 +203,8 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
         val oldKeys = keys
         val oldSx = sx; val oldSy = sy; val oldSz = sz
         val oldCr = cr; val oldCg = cg; val oldCb = cb; val oldWt = wt
+        val oldSdf = sdf; val oldSdfW = sdfW
+        val oldNx = nx; val oldNy = ny; val oldNz = nz
         val oldCap = capacity
 
         capacity = capacity shl 1
@@ -106,6 +213,8 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
         sx = FloatArray(capacity); sy = FloatArray(capacity); sz = FloatArray(capacity)
         cr = FloatArray(capacity); cg = FloatArray(capacity); cb = FloatArray(capacity)
         wt = FloatArray(capacity)
+        sdf = FloatArray(capacity); sdfW = FloatArray(capacity)
+        nx = FloatArray(capacity); ny = FloatArray(capacity); nz = FloatArray(capacity)
 
         for (j in 0 until oldCap) {
             val k = oldKeys[j]
@@ -116,6 +225,8 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
             sx[i] = oldSx[j]; sy[i] = oldSy[j]; sz[i] = oldSz[j]
             cr[i] = oldCr[j]; cg[i] = oldCg[j]; cb[i] = oldCb[j]
             wt[i] = oldWt[j]
+            sdf[i] = oldSdf[j]; sdfW[i] = oldSdfW[j]
+            nx[i] = oldNx[j]; ny[i] = oldNy[j]; nz[i] = oldNz[j]
         }
     }
 
@@ -133,10 +244,13 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
         val limit = dst.size / 6
         for (i in 0 until capacity) {
             if (keys[i] == 0L) continue
-            if (stride > 1 && (seen++ % stride) != 0) continue
-            if (written >= limit) break
             val w = wt[i]
             if (w <= 0f) continue
+            // Carving: a voxel whose signed distance says confidently "in front of the
+            // surface" is observed empty air; any accumulated point there is a ghost.
+            if (sdfW[i] > MIN_SDF_WEIGHT && sdf[i] > truncation * 0.6f) continue
+            if (stride > 1 && (seen++ % stride) != 0) continue
+            if (written >= limit) break
             dst[o] = sx[i] / w
             dst[o + 1] = sy[i] / w
             dst[o + 2] = sz[i] / w
@@ -207,6 +321,7 @@ class VoxelMap(val voxelSize: Float, private val maxEntries: Int) {
     companion object {
         private const val OFFSET = 1 shl 20
         private const val RANGE = 1 shl 21
+        const val MIN_SDF_WEIGHT = 1.5f
     }
 }
 

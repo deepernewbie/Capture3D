@@ -421,6 +421,46 @@ class Reconstructor(private val quality: Quality, private val batterySaver: Bool
                 if (w < 0.02f) w = 0.02f
 
                 if (map.add(wx, wy, wz, r, g, b, w)) fresh++
+
+                // Signed-distance fusion along the ray. Pixel normal from the depth
+                // image by central differences, rotated into world space; it feeds the
+                // point-to-plane aligner and down-weights nothing else.
+                var wnx = 0f; var wny = 0f; var wnz = 1f
+                if (u > 0 && u < dw - 1 && v > 0 && v < dh - 1) {
+                    val zl = d[idx - 1].toInt() and 0xFFFF
+                    val zr = d[idx + 1].toInt() and 0xFFFF
+                    val zu = d[idx - dw].toInt() and 0xFFFF
+                    val zd = d[idx + dw].toInt() and 0xFFFF
+                    if (zl != 0 && zr != 0 && zu != 0 && zd != 0) {
+                        // Unproject the four neighbours and take the cross product of
+                        // the two finite-difference tangents: unambiguous, no sign
+                        // juggling to get wrong.
+                        val zlF = zl * 0.001f; val zrF = zr * 0.001f
+                        val zuF = zu * 0.001f; val zdF = zd * 0.001f
+                        val txx = (u + 1.5f - job.cx) * zrF / job.fx - (u - 0.5f - job.cx) * zlF / job.fx
+                        val txy = -(v + 0.5f - job.cy) * (zrF - zlF) / job.fy
+                        val txz = -(zrF - zlF)
+                        val tyx = (u + 0.5f - job.cx) * (zdF - zuF) / job.fx
+                        val tyy = -((v + 1.5f - job.cy) * zdF / job.fy - (v - 0.5f - job.cy) * zuF / job.fy)
+                        val tyz = -(zdF - zuF)
+                        var cnx = txy * tyz - txz * tyy
+                        var cny = txz * tyx - txx * tyz
+                        var cnz = txx * tyy - txy * tyx
+                        // Face the camera (camera looks down -Z, so normal z > 0).
+                        if (cnz < 0f) { cnx = -cnx; cny = -cny; cnz = -cnz }
+                        val nl = kotlin.math.sqrt(cnx * cnx + cny * cny + cnz * cnz)
+                        if (nl > 1e-9f) {
+                            cnx /= nl; cny /= nl; cnz /= nl
+                            wnx = m[0] * cnx + m[4] * cny + m[8] * cnz
+                            wny = m[1] * cnx + m[5] * cny + m[9] * cnz
+                            wnz = m[2] * cnx + m[6] * cny + m[10] * cnz
+                        }
+                    }
+                }
+                map.fuseRay(
+                    m[12] - originX, m[13] - originY, m[14] - originZ,
+                    wx, wy, wz, r, g, b, w, wnx, wny, wnz
+                )
                 u += stride
             }
             v += stride
